@@ -48,6 +48,66 @@
 	</extension>
 
 	<extension plugin-id="denkbares-SemanticCore-Plugin-ExtensionPoints" point-id="RepositoryConfig"
+		id="RdfConfigRdf4j">
+		<parameter id="class" value="com.denkbares.semanticcore.config.RdfRdf4jConfig" />
+		<parameter id="name" value="RdfConfigRdf4j" />
+		<parameter id="description"
+			value="Repository config for rdf or empty reasoning (RDF4J memory store)" />
+		<parameter id="version" value="1.0" />
+		<parameter id="priority" value="5" />
+	</extension>
+
+	<extension plugin-id="denkbares-SemanticCore-Plugin-ExtensionPoints" point-id="RepositoryConfig"
+		id="RdfFSConfigRdf4j">
+		<parameter id="class" value="com.denkbares.semanticcore.config.RdfFSRdf4jConfig" />
+		<parameter id="name" value="RdfFSConfigRdf4j" />
+		<parameter id="description"
+			value="Repository config for rdf or empty reasoning based on the file system instead of memory (RDF4J native store)" />
+		<parameter id="version" value="1.0" />
+		<parameter id="priority" value="5" />
+	</extension>
+
+	<extension plugin-id="denkbares-SemanticCore-Plugin-ExtensionPoints" point-id="RepositoryConfig"
+		id="RdfsConfigRdf4j">
+		<parameter id="class" value="com.denkbares.semanticcore.config.RdfsRdf4jConfig" />
+		<parameter id="name" value="RdfsConfigRdf4j" />
+		<parameter id="description"
+			value="Repository config for rdfs reasoning with RDF4J" />
+		<parameter id="version" value="1.0" />
+		<parameter id="priority" value="5" />
+	</extension>
+
+	<extension plugin-id="denkbares-SemanticCore-Plugin-ExtensionPoints" point-id="RepositoryConfig"
+		id="RdfsPlusConfigRdf4j">
+		<parameter id="class" value="com.denkbares.semanticcore.config.RdfsPlusRdf4jConfig" />
+		<parameter id="name" value="RdfsPlusConfigRdf4j" />
+		<parameter id="description"
+			value="Repository config for rdfs reasoning with RDF4J, extended with inverseOf and possibly more" />
+		<parameter id="version" value="1.0" />
+		<parameter id="priority" value="5" />
+	</extension>
+
+	<extension plugin-id="denkbares-SemanticCore-Plugin-ExtensionPoints" point-id="RepositoryConfig"
+		id="RdfOptimizedConfigRdf4j">
+		<parameter id="class" value="com.denkbares.semanticcore.config.RdfRdf4jOptimizedConfig" />
+		<parameter id="name" value="RdfOptimizedConfigRdf4j" />
+		<parameter id="description"
+			value="Repository config for rdf or empty reasoning (RDF4J memory store), with outer bindings passed into BIND/UNION groups (like GraphDB)" />
+		<parameter id="version" value="1.0" />
+		<parameter id="priority" value="5" />
+	</extension>
+
+	<extension plugin-id="denkbares-SemanticCore-Plugin-ExtensionPoints" point-id="RepositoryConfig"
+		id="RdfsOptimizedConfigRdf4j">
+		<parameter id="class" value="com.denkbares.semanticcore.config.RdfsRdf4jOptimizedConfig" />
+		<parameter id="name" value="RdfsOptimizedConfigRdf4j" />
+		<parameter id="description"
+			value="Repository config for rdfs reasoning with RDF4J, with outer bindings passed into BIND/UNION groups (like GraphDB)" />
+		<parameter id="version" value="1.0" />
+		<parameter id="priority" value="5" />
+	</extension>
+
+	<extension plugin-id="denkbares-SemanticCore-Plugin-ExtensionPoints" point-id="RepositoryConfig"
 		id="RdfFSConfigSesame">
 		<parameter id="class" value="com.denkbares.semanticcore.config.RdfFSConfig" />
 		<parameter id="name" value="RdfFSConfigSesame" />
