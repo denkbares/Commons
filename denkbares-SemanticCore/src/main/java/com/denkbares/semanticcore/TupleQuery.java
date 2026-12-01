@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.TupleQueryResultHandler;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 
 /**
  * Implements a (prepared) tuple query, that holds the original connection, and closes the connection as the query is
@@ -152,5 +153,13 @@ public class TupleQuery implements org.eclipse.rdf4j.query.TupleQuery, AutoClose
 	@Override
 	public int getMaxExecutionTime() {
 		return tupleQuery.getMaxExecutionTime();
+	}
+
+	/**
+	 * Delegates to the wrapped query, so that the query plan of the underlying store can be inspected.
+	 */
+	@Override
+	public Explanation explain(Explanation.Level level) {
+		return tupleQuery.explain(level);
 	}
 }

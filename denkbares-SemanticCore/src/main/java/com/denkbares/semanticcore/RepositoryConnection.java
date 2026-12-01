@@ -48,6 +48,7 @@ import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.TupleQueryResultHandler;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.Update;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.RepositoryResult;
@@ -436,6 +437,11 @@ public class RepositoryConnection implements org.eclipse.rdf4j.repository.Reposi
 
 		public CounterTupleQuery(TupleQuery query) {
 			this.query = query;
+		}
+
+		@Override
+		public Explanation explain(Explanation.Level level) {
+			return query.explain(level);
 		}
 
 		@Override
