@@ -93,13 +93,19 @@ public class UnboundBindRelocator implements QueryOptimizer {
 		String target = element.getName();
 		if (isBoundElsewhereInGroup(extension, element, group)) return;
 		if (givenBindings.contains(target) || ScopeChangeRemover.getContextVariables(group).contains(target)) return;
+		moveToEndOfGroup(extension, element, group);
+	}
 
-		// below the filters that end the group, so that they see the target
+	/**
+	 * Moves the given element from its extension into a new extension at the end of the group with the given root:
+	 * below the filters that end the group, so that they see the target. Returns false if that is where it is already.
+	 */
+	static boolean moveToEndOfGroup(Extension extension, ExtensionElem element, TupleExpr group) {
 		TupleExpr position = group;
 		while (position instanceof Filter filter) {
 			position = filter.getArg();
 		}
-		if (position == extension) return;
+		if (position == extension) return false;
 
 		List<ExtensionElem> remaining = new ArrayList<>(extension.getElements());
 		remaining.remove(element);
@@ -113,9 +119,10 @@ public class UnboundBindRelocator implements QueryOptimizer {
 			root.setVariableScopeChange(false);
 			relocated.setVariableScopeChange(true);
 		}
+		return true;
 	}
 
-	private static boolean containsAggregateOrExists(ExtensionElem element) {
+	static boolean containsAggregateOrExists(ExtensionElem element) {
 		boolean[] found = { false };
 		element.getExpr().visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
@@ -132,7 +139,7 @@ public class UnboundBindRelocator implements QueryOptimizer {
 	 * by the patterns before it, by another BIND or by any pattern joined on the way up to the root of the group
 	 * (triple patterns, paths, VALUES, sub-selects, unions...).
 	 */
-	private static boolean isBoundElsewhereInGroup(Extension extension, ExtensionElem element, TupleExpr group) {
+	static boolean isBoundElsewhereInGroup(Extension extension, ExtensionElem element, TupleExpr group) {
 		String target = element.getName();
 		if (extension.getArg().getBindingNames().contains(target)) return true;
 		QueryModelNode child = null;

@@ -83,6 +83,11 @@ public class ScopeOptimizedConfigTest {
 			ex:p3 a ex:Process ; rdfs:label "P3" ; ex:hasSession ex:s3 .
 			ex:g1 a ex:Group ; ex:includes ex:g2, ex:p1 .
 			ex:g2 a ex:Group ; ex:includes ex:p2 .
+			ex:p1 ex:ec "E1" .
+			ex:p2 ex:ec "E2" .
+			ex:su1 a ex:Substance ; rdfs:label "S1" ; ex:ec "E1" .
+			ex:su2 a ex:Substance ; rdfs:label "S2" ; ex:ec "E2" .
+			ex:su3 a ex:Substance ; rdfs:label "S3" ; ex:ec "E3" .
 			""";
 
 	private static final String PREFIXES = """
@@ -191,6 +196,16 @@ public class ScopeOptimizedConfigTest {
 						?p a ex:Process .
 						{ ?p rdfs:label ?label . { SELECT ?p WHERE { ?p ex:number ?n } ORDER BY DESC(?n) LIMIT 1 } }
 						UNION { ?p ex:hasNothing ?label }
+					}""",
+			// the pattern of the KnowSEC overviews: a BIND fixing the processes first, then per kind of subject a group
+			// with a BIND between its patterns (moved to the end of the group and planned with ?p bound)
+			PREFIXES + """
+					SELECT ?p ?name ?typ WHERE {
+						?p a ex:Process .
+						BIND(?p AS ?first)
+						{ ?x a ex:Substance ; rdfs:label ?l . BIND(CONCAT("[", ?l, "]") AS ?name) ?p ex:ec ?ec . ?x ex:ec ?ec . BIND("S" AS ?typ) }
+						UNION
+						{ ?x a ex:Group . BIND(STR(?x) AS ?name) ?x ex:includes ?p . BIND("G" AS ?typ) }
 					}""",
 			// expressions in the SELECT clause that use each other, with HAVING
 			PREFIXES + """
