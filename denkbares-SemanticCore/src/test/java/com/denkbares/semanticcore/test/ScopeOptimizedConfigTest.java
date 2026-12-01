@@ -26,10 +26,15 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
+import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.rio.RDFFormat;
@@ -44,6 +49,7 @@ import com.denkbares.semanticcore.config.RdfRdf4jOptimizedConfig;
 import com.denkbares.semanticcore.config.RdfsConfig;
 import com.denkbares.semanticcore.config.RdfsRdf4jOptimizedConfig;
 import com.denkbares.semanticcore.config.RepositoryConfigs;
+import com.denkbares.semanticcore.optimizer.PathAwareEvaluationStatistics;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -75,6 +81,8 @@ public class ScopeOptimizedConfigTest {
 			ex:s2 ex:hasFact ex:f2 .
 			ex:f2 ex:object ex:status ; ex:value "Geplant" .
 			ex:p3 a ex:Process ; rdfs:label "P3" ; ex:hasSession ex:s3 .
+			ex:g1 a ex:Group ; ex:includes ex:g2, ex:p1 .
+			ex:g2 a ex:Group ; ex:includes ex:p2 .
 			""";
 
 	private static final String PREFIXES = """
@@ -137,6 +145,18 @@ public class ScopeOptimizedConfigTest {
 						{ ?p ex:number ?n . BIND("number" AS ?a) { BIND("x" AS ?b) } UNION { BIND("y" AS ?b) } }
 						UNION
 						{ ?p ex:hasSession ?s . BIND("session" AS ?a) }
+					}""",
+			// arbitrary length paths, bound at one end
+			PREFIXES + """
+					SELECT ?g ?p ?label WHERE {
+						?g a ex:Group .
+						?g ex:includes+ ?p .
+						?p a ex:Process ; rdfs:label ?label ; ex:hasSession ?s .
+					}""",
+			PREFIXES + """
+					SELECT ?p ?g WHERE {
+						?p a ex:Process .
+						OPTIONAL { ?g ex:includes* ?p . ?g a ex:Group }
 					}""");
 
 	private static SemanticCore rdf;
@@ -198,6 +218,51 @@ public class ScopeOptimizedConfigTest {
 		}
 		assertEquals(List.of("Process=http://example.org/p1 Status=\"Läuft\"", "Process=http://example.org/p2 Status=\"Geplant\""),
 				select(rdfOptimized, STATUS_UNION));
+	}
+
+	/**
+	 * A BIND before the pattern binding its input: strict SPARQL (unoptimized RDF4J) leaves the target empty, GraphDB
+	 * and the optimized configs bind it after the input, without changing anything else.
+	 */
+	@Test
+	public void bindBeforeItsInputIsEvaluatedAfterIt() {
+		String query = PREFIXES + """
+				SELECT ?p ?name ?other WHERE {
+					?p a ex:Process .
+					BIND(?label AS ?name)
+					BIND("x" AS ?other)
+					?p rdfs:label ?label .
+				}""";
+		List<String> expected = List.of(
+				"p=http://example.org/p1 name=\"P1\" other=\"x\"",
+				"p=http://example.org/p2 name=\"P2\" other=\"x\"",
+				"p=http://example.org/p3 name=\"P3\" other=\"x\"");
+		assertEquals(expected, select(rdfOptimized, query));
+		assertEquals(expected, select(rdfsOptimized, query));
+		assertTrue(select(rdf, query).stream().noneMatch(row -> row.contains("name=")));
+		// a BIND whose target is bound elsewhere in the group stays where it is
+		String conflicting = PREFIXES + """
+				SELECT ?p ?label WHERE {
+					?p a ex:Process .
+					BIND(?n AS ?label)
+					?p rdfs:label ?label .
+					?p ex:number ?n .
+				}""";
+		assertEquals(select(rdf, conflicting), select(rdfOptimized, conflicting));
+	}
+
+	@Test
+	public void pathsAreEstimatedByTheirPredicate() {
+		EvaluationStatistics statistics = new EvaluationStatistics();
+		StatementPattern anyPredicate = new StatementPattern(new Var("a"), new Var("p"), new Var("b"));
+		StatementPattern includes = new StatementPattern(new Var("a"),
+				new Var("const", Values.iri("http://example.org/includes"), true, true), new Var("b"));
+		ArbitraryLengthPath path = new ArbitraryLengthPath(new Var("a"), includes.clone(), new Var("b"), 1);
+		double unchanged = statistics.getCardinality(path);
+		double pathAware = new PathAwareEvaluationStatistics(statistics).getCardinality(path);
+		assertEquals(2 * statistics.getCardinality(anyPredicate), unchanged, 0.001);
+		assertEquals(2 * statistics.getCardinality(includes), pathAware, 0.001);
+		assertTrue(pathAware < unchanged);
 	}
 
 	@Test

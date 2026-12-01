@@ -32,8 +32,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.StandardQueryOptimiz
 
 /**
  * Evaluation strategy factory that uses the standard RDF4J optimizer pipeline, but runs the
- * {@link ScopeChangeRemover} first. Referenced by class name from the sail config of the {@code *_OPTIMIZED} RDF4J
- * repository configs, so it needs a public no-arg constructor.
+ * {@link UnboundBindRelocator} and the {@link ScopeChangeRemover} first, both to evaluate like GraphDB, and gives the
+ * join optimizer the {@link PathAwareEvaluationStatistics}. Referenced by class name from the sail config of the
+ * {@code *_OPTIMIZED} RDF4J repository configs, so it needs a public no-arg constructor.
  *
  * @author Albrecht Striffler (denkbares GmbH)
  * @created 01.12.2026
@@ -44,8 +45,11 @@ public class ScopeOptimizingEvaluationStrategyFactory extends DefaultEvaluationS
 	public EvaluationStrategy createEvaluationStrategy(Dataset dataset, TripleSource tripleSource, EvaluationStatistics statistics) {
 		EvaluationStrategy strategy = super.createEvaluationStrategy(dataset, tripleSource, statistics);
 		List<QueryOptimizer> optimizers = new ArrayList<>();
+		optimizers.add(new UnboundBindRelocator());
 		optimizers.add(new ScopeChangeRemover());
-		new StandardQueryOptimizerPipeline(strategy, tripleSource, statistics).getOptimizers().forEach(optimizers::add);
+		new StandardQueryOptimizerPipeline(strategy, tripleSource, new PathAwareEvaluationStatistics(statistics))
+				.getOptimizers()
+				.forEach(optimizers::add);
 		strategy.setOptimizerPipeline(() -> optimizers);
 		return strategy;
 	}
