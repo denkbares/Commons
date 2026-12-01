@@ -414,6 +414,25 @@ public class ScopeOptimizedConfigTest {
 				select(rdfOptimized, query));
 	}
 
+	/**
+	 * A FILTER (?g = iri) inside NOT EXISTS on a variable bound only outside: SPARQL substitutes the outer value. Plain
+	 * RDF4J replaces the inner part by an empty result (SameTermFilterOptimizer) and keeps every row; GraphDB drops the
+	 * filter and also removes (g1, p1).
+	 */
+	@Test
+	public void notExistsSeesOuterVariableInFilter() {
+		String query = PREFIXES + """
+				SELECT ?g ?p WHERE {
+					?g ex:includes ?p .
+					FILTER NOT EXISTS { ?p ex:hasSession ?s . FILTER (?g = ex:g2) }
+				}""";
+		assertEquals(List.of(
+						"g=http://example.org/g1 p=http://example.org/g2",
+						"g=http://example.org/g1 p=http://example.org/p1"),
+				select(rdfOptimized, query));
+		assertEquals(3, select(rdf, query).size());
+	}
+
 	@Test
 	public void pathsAreEstimatedByTheirPredicate() {
 		EvaluationStatistics statistics = new EvaluationStatistics();

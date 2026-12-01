@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryJoinOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.SameTermFilterOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.StandardQueryOptimizerPipeline;
 
 /**
@@ -45,7 +46,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.StandardQueryOptimiz
  * the planning it moves BINDs out of the way of the join optimizer ({@link InnerBindRelocator}), gives the join
  * optimizer the {@link PathAwareEvaluationStatistics} and lets the {@link BoundJoinReplanner} plan again what the
  * join optimizer planned with too few bound variables. MINUS is evaluated with an index on the right solutions
- * ({@link IndexedMinusIteration}) instead of comparing every left solution with every right one. Referenced by class
+ * ({@link IndexedMinusIteration}) instead of comparing every left solution with every right one. A
+ * {@code FILTER (?x = <iri>)} inside (NOT) EXISTS sees the outer value of {@code ?x}
+ * ({@link ExistsAwareSameTermFilterOptimizer}). Referenced by class
  * name from the sail config of the {@code *_OPTIMIZED} RDF4J repository configs, so it needs a public no-arg
  * constructor.
  *
@@ -73,6 +76,10 @@ public class ScopeOptimizingEvaluationStrategyFactory extends DefaultEvaluationS
 		optimizers.add(new ScopeChangeRemover());
 		EvaluationStatistics pathAwareStatistics = new PathAwareEvaluationStatistics(statistics);
 		for (QueryOptimizer optimizer : new StandardQueryOptimizerPipeline(strategy, tripleSource, pathAwareStatistics).getOptimizers()) {
+			if (optimizer instanceof SameTermFilterOptimizer) {
+				optimizers.add(new ExistsAwareSameTermFilterOptimizer());
+				continue;
+			}
 			optimizers.add(optimizer);
 			if (optimizer instanceof QueryJoinOptimizer) {
 				optimizers.add(new BoundJoinReplanner(pathAwareStatistics, strategy.isTrackResultSize()));

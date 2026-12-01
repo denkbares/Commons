@@ -1,1 +1,2 @@
 com.denkbares.semanticcore.inference.SchemaCachingRdfsPlusInferencerFactory
+com.denkbares.semanticcore.inference.rules.RuleSetInferencerFactory

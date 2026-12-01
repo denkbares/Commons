@@ -73,7 +73,8 @@ public class Rdf4jConfigNamesTest {
 
 	@Test
 	public void optimizedRdf4jConfigsAreRegistered() {
-		for (String name : new String[] { "RDF_RDF4J_OPTIMIZED", "RDFS_RDF4J_OPTIMIZED" }) {
+		for (String name : new String[] { "RDF_RDF4J_OPTIMIZED", "RDFS_RDF4J_OPTIMIZED",
+				"OWL_HORST_RDF4J_OPTIMIZED", "OWL_HORST_RDF4J_OPTIMIZED_WITH_PROPERTY_CHAINS" }) {
 			RepositoryConfig config = RepositoryConfigs.get(name);
 			assertNotNull(name + " is not registered", config);
 			assertTrue(name + " should use the scope optimizer",
