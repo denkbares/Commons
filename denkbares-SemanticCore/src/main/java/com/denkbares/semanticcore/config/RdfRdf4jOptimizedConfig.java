@@ -28,10 +28,17 @@ import org.eclipse.rdf4j.sail.memory.config.MemoryStoreConfig;
 import com.denkbares.semanticcore.optimizer.ScopeOptimizingEvaluationStrategyFactory;
 
 /**
- * Like {@link RdfRdf4jConfig} (RDF4J memory store, no reasoning), but with the
- * {@link com.denkbares.semanticcore.optimizer.ScopeChangeRemover} in the query optimizer pipeline. Queries with BIND
- * inside UNION or OPTIONAL groups then get the outer bindings passed into the group, like in GraphDB, instead of
- * evaluating each group on the whole store.
+ * Like {@link RdfRdf4jConfig} (RDF4J memory store, no reasoning), but evaluating the queries with the
+ * {@link ScopeOptimizingEvaluationStrategyFactory}, to run queries written against GraphDB without rewriting them:
+ * <ul>
+ * <li>{@link com.denkbares.semanticcore.optimizer.ScopeChangeRemover}: groups (e.g. UNION branches with a BIND) get
+ * the outer bindings passed in, instead of being evaluated on the whole store,</li>
+ * <li>{@link com.denkbares.semanticcore.optimizer.UnboundBindRelocator}: a BIND written before the patterns binding
+ * its inputs is evaluated after them,</li>
+ * <li>{@link com.denkbares.semanticcore.optimizer.PathAwareEvaluationStatistics}: paths like {@code p+} are planned
+ * by the size of their predicate.</li>
+ * </ul>
+ * What still differs from GraphDB is listed in the documentation of these classes.
  *
  * @author Albrecht Striffler (denkbares GmbH)
  * @created 01.12.2026

@@ -157,7 +157,46 @@ public class ScopeOptimizedConfigTest {
 					SELECT ?p ?g WHERE {
 						?p a ex:Process .
 						OPTIONAL { ?g ex:includes* ?p . ?g a ex:Group }
-					}""");
+					}""",
+			// FILTER, bound() and NOT EXISTS of a group do not see variables bound outside of it (unlike GraphDB)
+			PREFIXES + """
+					SELECT ?p ?n WHERE {
+						?p ex:number ?n .
+						{ ?p ex:hasSession ?s . FILTER(?n > 1) }
+					}""",
+			PREFIXES + """
+					SELECT ?p ?n WHERE {
+						?p ex:number ?n .
+						{ ?p ex:hasSession ?s . FILTER(!bound(?n)) }
+					}""",
+			PREFIXES + """
+					SELECT ?a ?c WHERE {
+						ex:p2 ex:number ?c .
+						{ ?a a ex:Process . FILTER NOT EXISTS { ?a ex:number ?c } }
+					}""",
+			// neither does a BIND in a UNION branch (unlike GraphDB)
+			PREFIXES + """
+					SELECT ?p ?n ?m WHERE {
+						?p ex:number ?n .
+						{ ?p ex:hasSession ?s . BIND(?n + 1 AS ?m) } UNION { ?p ex:hasNothing ?s . BIND(0 AS ?m) }
+					}""",
+			// sub-select with LIMIT in a group and in a UNION branch: the outer bindings must not get into it
+			PREFIXES + """
+					SELECT ?p ?label WHERE {
+						?p a ex:Process .
+						{ ?p rdfs:label ?label . { SELECT ?p WHERE { ?p ex:number ?n } ORDER BY DESC(?n) LIMIT 1 } }
+					}""",
+			PREFIXES + """
+					SELECT ?p ?label WHERE {
+						?p a ex:Process .
+						{ ?p rdfs:label ?label . { SELECT ?p WHERE { ?p ex:number ?n } ORDER BY DESC(?n) LIMIT 1 } }
+						UNION { ?p ex:hasNothing ?label }
+					}""",
+			// expressions in the SELECT clause that use each other, with HAVING
+			PREFIXES + """
+					SELECT ?s (COUNT(?f) AS ?count) (?count * 2 AS ?double) WHERE {
+						?s ex:hasFact ?f .
+					} GROUP BY ?s HAVING (COUNT(?f) > 1)""");
 
 	private static SemanticCore rdf;
 	private static SemanticCore rdfOptimized;
@@ -249,6 +288,115 @@ public class ScopeOptimizedConfigTest {
 					?p ex:number ?n .
 				}""";
 		assertEquals(select(rdf, conflicting), select(rdfOptimized, conflicting));
+	}
+
+	/**
+	 * A FILTER of the group on the variable of a relocated BIND: the BIND is placed below the filters of its group, so
+	 * the filter sees the variable, like in GraphDB.
+	 */
+	@Test
+	public void filterSeesTheRelocatedBind() {
+		String query = PREFIXES + """
+				SELECT ?p ?name WHERE {
+					?p a ex:Process .
+					BIND(?label AS ?name)
+					?p rdfs:label ?label .
+					FILTER(?name = "P1")
+				}""";
+		List<String> expected = List.of("p=http://example.org/p1 name=\"P1\"");
+		assertEquals(expected, select(rdfOptimized, query));
+		assertEquals(expected, select(rdfsOptimized, query));
+		assertTrue(select(rdf, query).isEmpty());
+	}
+
+	/**
+	 * A relocated BIND must not overwrite its target: neither if VALUES binds it in the same group, nor if the
+	 * patterns around the group (here the left side of the OPTIONAL) bind it.
+	 */
+	@Test
+	public void bindIsNotRelocatedOntoABoundTarget() {
+		String values = PREFIXES + """
+				SELECT ?p ?x ?n WHERE {
+					?p a ex:Process .
+					BIND(?n AS ?x)
+					VALUES ?x { 7 8 }
+					?p ex:number ?n .
+				}""";
+		// compared by plan: with assertions enabled, RDF4J itself fails on evaluating a BIND followed by VALUES of its
+		// target ("variable already bound"), without them it returns the four rows of strict SPARQL
+		assertEquals(explain(rdf, values), explain(rdfOptimized, values));
+		String outer = PREFIXES + """
+				SELECT ?p ?m ?l WHERE {
+					?p ex:number ?m .
+					OPTIONAL { BIND(?l AS ?m) ?p rdfs:label ?l }
+				}""";
+		assertEquals(2, select(rdf, outer).size());
+		assertEquals(select(rdf, outer), select(rdfOptimized, outer));
+	}
+
+	/**
+	 * MINUS in a group, with a variable on its right side that is bound only outside the group. Evaluated with the outer
+	 * bindings, RDF4J subtracts only the matches for that value, so the result would depend on the join order chosen
+	 * from the statistics. The group keeps its scope: strict SPARQL result for any data.
+	 */
+	@Test
+	public void groupWithMinusOnAnOuterVariableKeepsItsScope() {
+		List<String> expected = List.of("a=http://example.org/p3 c=\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+		String group = PREFIXES + """
+				SELECT ?a ?c WHERE {
+					ex:p2 ex:number ?c .
+					{ ?a a ex:Process . MINUS { ?a ex:number ?c } }
+				}""";
+		assertEquals(expected, select(rdf, group));
+		assertEquals(expected, select(rdfOptimized, group));
+		assertTrue(explain(rdfOptimized, group).contains("Difference (new scope)"));
+		String union = PREFIXES + """
+				SELECT ?a ?c WHERE {
+					ex:p2 ex:number ?c .
+					{ ?a a ex:Process . MINUS { ?a ex:number ?c } } UNION { ?a a ex:Nothing }
+				}""";
+		assertEquals(expected, select(rdf, union));
+		assertEquals(expected, select(rdfOptimized, union));
+		// patterns after the MINUS, in a group and without one: plain RDF4J subtracts with the outer bindings here if it
+		// evaluates the outer pattern first (as with this data), and without them otherwise
+		String followedByPattern = PREFIXES + """
+				SELECT ?a ?c WHERE {
+					ex:p2 ex:number ?c .
+					{ ?a a ex:Process MINUS { ?a ex:number ?c } ?a rdfs:label ?label . ?a ex:hasSession ?s }
+				}""";
+		assertEquals(expected, select(rdfOptimized, followedByPattern));
+		String withoutGroup = PREFIXES + """
+				SELECT ?a ?c WHERE {
+					?a a ex:Process MINUS { ?a ex:number ?c }
+					?a rdfs:label ?label . ex:p2 ex:number ?c
+				}""";
+		assertEquals(expected, select(rdfOptimized, withoutGroup));
+		// a MINUS that only uses variables of its own group does not need the scope
+		String ownVariables = PREFIXES + """
+				SELECT ?a ?c WHERE {
+					ex:p2 ex:number ?c .
+					{ ?a a ex:Process . MINUS { ?a ex:number ?n } }
+				}""";
+		assertFalse(explain(rdfOptimized, ownVariables).contains("new scope"));
+		assertEquals(expected, select(rdfOptimized, ownVariables));
+	}
+
+	/**
+	 * OPTIONAL in a group, binding a variable that is also bound outside: without its scope the group is joined
+	 * correctly for the rows where the OPTIONAL did not match (plain RDF4J loses them in its hash join, depending on
+	 * the join order).
+	 */
+	@Test
+	public void optionalInGroupJoinsRowsWithoutMatch() {
+		String query = PREFIXES + """
+				SELECT ?a ?c WHERE {
+					ex:p2 ex:number ?c .
+					{ ?a a ex:Process . OPTIONAL { ?a ex:number ?c } }
+				}""";
+		assertEquals(List.of(
+						"a=http://example.org/p2 c=\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+						"a=http://example.org/p3 c=\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"),
+				select(rdfOptimized, query));
 	}
 
 	@Test

@@ -20,7 +20,7 @@
 package com.denkbares.semanticcore.optimizer;
 
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
@@ -33,9 +33,7 @@ import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
-import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
-import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -48,7 +46,12 @@ import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
  * every BIND after its inputs, and the KnowWE queries are written against GraphDB.
  * <p>
  * Only the binding is moved, the original BIND node stays in place (without elements), so the evaluation order of the
- * patterns does not change. BINDs whose inputs are bound before them are not touched.
+ * patterns does not change. It is placed below the filters that end the group, so that they see its variable. BINDs
+ * whose inputs are bound before them are not touched, neither are BINDs whose target is bound by anything else in the
+ * group or around it (the relocated BIND would overwrite it).
+ * <p>
+ * Not covered: a BIND whose inputs are bound only outside of its UNION branch (GraphDB binds it) or by a following
+ * OPTIONAL, and a FILTER written before the BIND that uses its variable.
  *
  * @author Albrecht Striffler (denkbares GmbH)
  * @created 01.12.2026
@@ -57,6 +60,7 @@ public class UnboundBindRelocator implements QueryOptimizer {
 
 	@Override
 	public void optimize(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings) {
+		Set<String> givenBindings = bindings == null ? Collections.emptySet() : bindings.getBindingNames();
 		List<Extension> extensions = new ArrayList<>();
 		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
@@ -67,12 +71,12 @@ public class UnboundBindRelocator implements QueryOptimizer {
 		});
 		for (Extension extension : extensions) {
 			for (ExtensionElem element : new ArrayList<>(extension.getElements())) {
-				relocate(extension, element);
+				relocate(extension, element, givenBindings);
 			}
 		}
 	}
 
-	private static void relocate(Extension extension, ExtensionElem element) {
+	private static void relocate(Extension extension, ExtensionElem element, Set<String> givenBindings) {
 		Set<String> inputs = VarNameCollector.process(element.getExpr());
 		if (inputs.isEmpty() || extension.getArg().getBindingNames().containsAll(inputs)) return;
 		if (containsAggregateOrExists(element)) return;
@@ -86,15 +90,29 @@ public class UnboundBindRelocator implements QueryOptimizer {
 			group = (TupleExpr) group.getParentNode();
 		}
 		if (group == extension || !group.getBindingNames().containsAll(inputs)) return;
-		if (getOtherAssignedVariables(group, element).contains(element.getName())) return;
+		String target = element.getName();
+		if (isBoundElsewhereInGroup(extension, element, group)) return;
+		if (givenBindings.contains(target) || ScopeChangeRemover.getContextVariables(group).contains(target)) return;
+
+		// below the filters that end the group, so that they see the target
+		TupleExpr position = group;
+		while (position instanceof Filter filter) {
+			position = filter.getArg();
+		}
+		if (position == extension) return;
 
 		List<ExtensionElem> remaining = new ArrayList<>(extension.getElements());
 		remaining.remove(element);
 		extension.setElements(remaining);
 		Extension relocated = new Extension();
-		group.replaceWith(relocated);
-		relocated.setArg(group);
+		position.replaceWith(relocated);
+		relocated.setArg(position);
 		relocated.addElement(element);
+		// if it wraps the root of the group, it is the root now and carries the scope of the group
+		if (position instanceof AbstractQueryModelNode root && root.isVariableScopeChange()) {
+			root.setVariableScopeChange(false);
+			relocated.setVariableScopeChange(true);
+		}
 	}
 
 	private static boolean containsAggregateOrExists(ExtensionElem element) {
@@ -110,26 +128,28 @@ public class UnboundBindRelocator implements QueryOptimizer {
 	}
 
 	/**
-	 * All variables bound in the group by anything else than the given element.
+	 * Returns whether the target of the given element is bound in the group by anything else than the element itself:
+	 * by the patterns before it, by another BIND or by any pattern joined on the way up to the root of the group
+	 * (triple patterns, paths, VALUES, sub-selects, unions...).
 	 */
-	private static Set<String> getOtherAssignedVariables(TupleExpr group, ExtensionElem element) {
-		Set<String> names = new HashSet<>();
-		group.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-			@Override
-			public void meet(ExtensionElem node) {
-				if (node != element) names.add(node.getName());
+	private static boolean isBoundElsewhereInGroup(Extension extension, ExtensionElem element, TupleExpr group) {
+		String target = element.getName();
+		if (extension.getArg().getBindingNames().contains(target)) return true;
+		QueryModelNode child = null;
+		QueryModelNode node = extension;
+		while (true) {
+			if (node instanceof Extension other) {
+				for (ExtensionElem otherElement : other.getElements()) {
+					if (otherElement != element && otherElement.getName().equals(target)) return true;
+				}
 			}
-
-			@Override
-			public void meet(StatementPattern node) {
-				names.addAll(node.getBindingNames());
+			else if (node instanceof Join join) {
+				TupleExpr sibling = (join.getLeftArg() == child) ? join.getRightArg() : join.getLeftArg();
+				if (sibling.getBindingNames().contains(target)) return true;
 			}
-
-			@Override
-			public void meet(Projection node) {
-				names.addAll(node.getBindingNames());
-			}
-		});
-		return names;
+			if (node == group) return false;
+			child = node;
+			node = node.getParentNode();
+		}
 	}
 }

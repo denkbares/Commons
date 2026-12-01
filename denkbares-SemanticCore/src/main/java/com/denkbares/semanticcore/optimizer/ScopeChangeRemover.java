@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.AbstractQueryModelNode;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Difference;
+import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
@@ -39,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 
 /**
  * Removes the "new variable scope" marker that the SPARQL parser puts on every group graph pattern containing a BIND,
@@ -47,12 +49,22 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
  * branch per status value, each with a {@code BIND("..." AS ?Status)}), this means scanning the whole store for every
  * branch. Without the marker, RDF4J passes the outer bindings into the group, which is also what GraphDB does.
  * <p>
- * Sub-selects keep their scope. A group also keeps its scope if a BIND inside it assigns a variable that the
- * surrounding patterns may already have bound, because RDF4J would then overwrite that binding instead of joining
- * on it.
- * <p>
- * The difference to strict SPARQL semantics: expressions inside the group (BIND, FILTER) see variables bound outside
- * the group. This is the behavior of GraphDB, which the KnowWE queries are written against.
+ * Sub-selects keep their scope. A group also keeps its scope
+ * <ul>
+ * <li>if a BIND inside it assigns a variable that the surrounding patterns may already have bound, because RDF4J
+ * would then overwrite that binding instead of joining on it,</li>
+ * <li>if a MINUS inside it reads a variable that is bound only outside of it: with the outer bindings RDF4J subtracts
+ * only the matches for that value, without them all matches, so the result would depend on the join order chosen from
+ * the statistics. Such a MINUS is additionally wrapped into an empty BIND node with a scope of its own: RDF4J drops
+ * the scope of a group that is a plain join and does not isolate a scoped group in the middle of a join, but it
+ * always evaluates BIND nodes first. The result is the one of strict SPARQL for any data, also where plain RDF4J
+ * depends on the join order. GraphDB always subtracts with the outer bindings; this is not reproduced.</li>
+ * </ul>
+ * Effect on results, compared to plain RDF4J: an OPTIONAL in a group that binds a variable also bound outside is
+ * joined correctly (the hash join of plain RDF4J loses the rows without match). A BIND in a group may see variables
+ * bound outside of it, if RDF4J happens to evaluate the group after them; GraphDB always does, see
+ * {@link UnboundBindRelocator} for the cases made reliable. FILTER, bound() and (NOT) EXISTS in a group do not see
+ * outer variables, with or without scope, because RDF4J restricts their bindings to the group; GraphDB does.
  *
  * @author Albrecht Striffler (denkbares GmbH)
  * @created 01.12.2026
@@ -76,29 +88,46 @@ public class ScopeChangeRemover implements QueryOptimizer {
 		// decide first, then change, so that every decision is made on the parsed query
 		Set<String> givenBindings = bindings == null ? Collections.emptySet() : bindings.getBindingNames();
 		List<AbstractQueryModelNode> removable = new ArrayList<>();
+		List<Difference> scopedDifferences = new ArrayList<>();
 		for (AbstractQueryModelNode scope : scopes) {
-			Set<String> assigned = getAssignedVariables(scope);
-			if (assigned.isEmpty()) {
+			Set<String> assigned = new HashSet<>();
+			List<Difference> differences = new ArrayList<>();
+			collectAssignedVariablesAndDifferences(scope, assigned, differences);
+			if (assigned.isEmpty() && differences.isEmpty()) {
 				removable.add(scope);
 				continue;
 			}
 			Set<String> context = getContextVariables(scope);
+			// the given bindings do not count for MINUS: they get into every part of the query anyway
+			if (differences.stream().anyMatch(difference -> readsVariableBoundOnlyOutside(difference, context))) continue;
 			context.addAll(givenBindings);
 			if (Collections.disjoint(assigned, context)) {
 				removable.add(scope);
 			}
 		}
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Difference node) {
+				if (readsVariableBoundOnlyOutside(node, getContextVariables(node))) scopedDifferences.add(node);
+				super.meet(node);
+			}
+		});
 		for (AbstractQueryModelNode scope : removable) {
 			scope.setVariableScopeChange(false);
+		}
+		for (Difference difference : scopedDifferences) {
+			Extension barrier = new Extension();
+			difference.replaceWith(barrier);
+			barrier.setArg(difference);
+			barrier.setVariableScopeChange(true);
 		}
 	}
 
 	/**
-	 * Returns the variables assigned by BIND (or other extensions) inside the given group, without looking into
-	 * sub-selects.
+	 * Collects the variables assigned by BIND (or other extensions) and the MINUS nodes inside the given group, without
+	 * looking into sub-selects.
 	 */
-	private static Set<String> getAssignedVariables(QueryModelNode group) {
-		Set<String> assigned = new HashSet<>();
+	private static void collectAssignedVariablesAndDifferences(QueryModelNode group, Set<String> assigned, List<Difference> differences) {
 		group.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			public void meet(Projection node) {
@@ -111,8 +140,25 @@ public class ScopeChangeRemover implements QueryOptimizer {
 				assigned.add(node.getName());
 				super.meet(node);
 			}
+
+			@Override
+			public void meet(Difference node) {
+				differences.add(node);
+				super.meet(node);
+			}
 		});
-		return assigned;
+	}
+
+	/**
+	 * Returns whether the right side of the given MINUS uses one of the given variables (the ones that may be bound
+	 * around it) that its left side does not bind for sure. Only then the bindings from outside change what is
+	 * subtracted: a variable that the left side always binds has to match on the right side anyway.
+	 */
+	private static boolean readsVariableBoundOnlyOutside(Difference difference, Set<String> context) {
+		Set<String> variables = new HashSet<>(VarNameCollector.process(difference.getRightArg()));
+		variables.retainAll(context);
+		variables.removeAll(difference.getLeftArg().getAssuredBindingNames());
+		return !variables.isEmpty();
 	}
 
 	/**
@@ -120,7 +166,7 @@ public class ScopeChangeRemover implements QueryOptimizer {
 	 * surroundings: the variables of all join partners up to the enclosing (sub-)select. This is a superset, it does
 	 * not depend on the join order chosen later.
 	 */
-	private static Set<String> getContextVariables(QueryModelNode group) {
+	static Set<String> getContextVariables(QueryModelNode group) {
 		Set<String> context = new HashSet<>();
 		QueryModelNode child = group;
 		QueryModelNode parent = group.getParentNode();

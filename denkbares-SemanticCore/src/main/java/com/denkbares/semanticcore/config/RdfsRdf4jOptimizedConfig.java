@@ -30,9 +30,8 @@ import org.eclipse.rdf4j.sail.memory.config.MemoryStoreConfig;
 import com.denkbares.semanticcore.optimizer.ScopeOptimizingEvaluationStrategyFactory;
 
 /**
- * Like {@link RdfsRdf4jConfig} (RDF4J memory store with RDFS reasoning), but with the
- * {@link com.denkbares.semanticcore.optimizer.ScopeChangeRemover} in the query optimizer pipeline, see
- * {@link RdfRdf4jOptimizedConfig}.
+ * Like {@link RdfsRdf4jConfig} (RDF4J memory store with RDFS reasoning), but evaluating the queries with the
+ * {@link ScopeOptimizingEvaluationStrategyFactory}, see {@link RdfRdf4jOptimizedConfig}.
  *
  * @author Albrecht Striffler (denkbares GmbH)
  * @created 01.12.2026

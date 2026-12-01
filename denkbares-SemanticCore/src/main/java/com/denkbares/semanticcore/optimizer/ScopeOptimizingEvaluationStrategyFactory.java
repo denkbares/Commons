@@ -32,8 +32,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.StandardQueryOptimiz
 
 /**
  * Evaluation strategy factory that uses the standard RDF4J optimizer pipeline, but runs the
- * {@link UnboundBindRelocator} and the {@link ScopeChangeRemover} first, both to evaluate like GraphDB, and gives the
- * join optimizer the {@link PathAwareEvaluationStatistics}. Referenced by class name from the sail config of the
+ * {@link UnboundBindRelocator} and the {@link ScopeChangeRemover} first, both to evaluate more like GraphDB, and gives
+ * the join optimizer the {@link PathAwareEvaluationStatistics}. Referenced by class name from the sail config of the
  * {@code *_OPTIMIZED} RDF4J repository configs, so it needs a public no-arg constructor.
  *
  * @author Albrecht Striffler (denkbares GmbH)
