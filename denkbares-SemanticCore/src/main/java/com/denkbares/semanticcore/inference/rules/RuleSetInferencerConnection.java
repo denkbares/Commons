@@ -20,9 +20,17 @@
 package com.denkbares.semanticcore.inference.rules;
 
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.transaction.IsolationLevel;
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.sail.SailConnectionListener;
 import org.eclipse.rdf4j.sail.SailException;
@@ -34,20 +42,46 @@ import org.slf4j.LoggerFactory;
 import com.denkbares.utils.Stopwatch;
 
 /**
- * Connection of the {@link RuleSetInferencer}: collects the explicit statements added in a transaction and lets the
- * engine infer from them when the updates are flushed. If explicit statements were removed, or the engine does not
- * know the current state, it infers everything anew.
+ * Connection of the {@link RuleSetInferencer}: notes the triples whose explicit statements were added or removed in a
+ * transaction and lets the engine update the inferred statements when the updates are flushed, see
+ * {@link RuleEngine#update}. RDF4J may report the same change more than once (e.g. a second remove of the same
+ * statement before the changes are flushed), so the changes do not cancel each other out; the last reported change of
+ * a triple decides: added, or removed, unless it is still explicit in another context. If the engine does not know
+ * the current state, or the transaction cleared statements, it infers everything anew from the explicit statements.
+ * <p>
+ * RDF4J's MemoryStore loses a statement that is removed as explicit statement and added as inferred statement in
+ * the same transaction (in either order). Inferred statements whose triple was removed as explicit statement in the
+ * running transaction are therefore added in a second transaction directly after the commit; until then they are
+ * missing, also for the transaction itself.
+ * <p>
+ * With snapshot isolation ({@link IsolationLevels#SNAPSHOT}, {@link IsolationLevels#SERIALIZABLE}) a transaction
+ * changes the state it began with, while the engine knows the latest committed state. Such transactions take the
+ * write lock of the inferencer at their begin, not at their first change (the default {@link
+ * IsolationLevels#SNAPSHOT_READ} reads the latest committed state and needs no such lock).
+ * <p>
+ * With the system property <tt>semanticcore.ruleset.verify=true</tt>, every update is compared with inferring
+ * everything anew, and the store with the engine. Differences are logged as errors and counted, see
+ * {@link RuleSetInferencer#getVerifyFailures()}. This is for tests, it doubles the work of every commit.
  *
  * @author Albrecht Striffler (denkbares GmbH) + Claude
  * @created 01.12.2026
  */
 public class RuleSetInferencerConnection extends InferencerConnectionWrapper implements SailConnectionListener {
 
+	public static final String VERIFY_PROPERTY = "semanticcore.ruleset.verify";
+
 	private static final Logger LOGGER = LoggerFactory.getLogger(RuleSetInferencerConnection.class);
 
 	private final RuleSetInferencer sail;
-	private final List<Statement> added = new ArrayList<>();
-	private boolean removed = false;
+	/** the triples (without context) whose explicit statements were changed since the last flush, true if the last
+	 * change added the statement, false if it removed it */
+	private final Map<Statement, Boolean> touched = new LinkedHashMap<>();
+	/** the triples (without context) removed as explicit statements in the running transaction */
+	private final Set<Statement> removedInTransaction = new HashSet<>();
+	/** inferred statements to add after the commit, see the comment of this class */
+	private final Set<Statement> deferred = new LinkedHashSet<>();
+	/** true if statements were cleared (RDF4J reports them one by one to listeners, we infer anew nevertheless) */
+	private boolean cleared = false;
 	/** true while this connection writes inferred statements itself, which are not explicit changes */
 	private boolean writingInferred = false;
 	private boolean locked = false;
@@ -64,14 +98,43 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 	public void statementAdded(Statement statement) {
 		if (writingInferred) return;
 		lock();
-		added.add(statement);
+		touched.put(triple(statement), true);
 	}
 
 	@Override
 	public void statementRemoved(Statement statement) {
 		if (writingInferred) return;
 		lock();
-		removed = true;
+		Statement triple = triple(statement);
+		touched.put(triple, false);
+		removedInTransaction.add(triple);
+	}
+
+	@Override
+	public void begin() throws SailException {
+		lockForIsolation(sail.getDefaultIsolationLevel());
+		super.begin();
+	}
+
+	@Override
+	public void begin(IsolationLevel level) throws SailException {
+		lockForIsolation(level == null ? sail.getDefaultIsolationLevel() : level);
+		super.begin(level);
+	}
+
+	private void lockForIsolation(IsolationLevel level) {
+		if (level != null && level.isCompatibleWith(IsolationLevels.SNAPSHOT)) lock();
+	}
+
+	private static Statement triple(Statement statement) {
+		return RuleEngine.canonical(statement);
+	}
+
+	@Override
+	public void clear(Resource... contexts) throws SailException {
+		lock();
+		cleared = true;
+		super.clear(contexts);
 	}
 
 	private void lock() {
@@ -91,58 +154,184 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 	@Override
 	public void flushUpdates() throws SailException {
 		super.flushUpdates();
-		if (!removed && added.isEmpty()) return;
+		if (!cleared && touched.isEmpty()) return;
 		Stopwatch stopwatch = new Stopwatch();
 		RuleEngine engine = sail.getEngine();
 		engineChanged = true;
-		if (removed || !sail.isEngineValid()) {
-			List<Statement> explicit = new ArrayList<>();
-			try (CloseableIteration<? extends Statement, SailException> statements =
-						 getWrappedConnection().getStatements(null, null, null, false)) {
-				while (statements.hasNext()) explicit.add(statements.next());
-			}
-			List<Statement> inferred = engine.load(explicit);
-			writingInferred = true;
-			try {
+		writingInferred = true;
+		try {
+			if (cleared || !sail.isEngineValid()) {
+				List<Statement> explicit = getExplicitStatements();
+				List<Statement> inferred = engine.load(explicit);
 				getWrappedConnection().clearInferred();
-				for (Statement statement : inferred) {
-					getWrappedConnection().addInferredStatement(statement.getSubject(), statement.getPredicate(), statement.getObject());
+				deferred.clear();
+				addInferred(inferred);
+				sail.setEngineValid(true);
+				LOGGER.debug("Inferred {} statements from {} explicit statements in {}", inferred.size(), explicit.size(), stopwatch.getDisplay());
+			}
+			else {
+				// the net change of each touched triple (see the comment of this class)
+				List<Statement> removedTriples = new ArrayList<>();
+				List<Statement> addedTriples = new ArrayList<>();
+				for (Map.Entry<Statement, Boolean> entry : touched.entrySet()) {
+					Statement triple = entry.getKey();
+					boolean known = engine.isExplicit(triple);
+					if (entry.getValue()) {
+						if (!known) addedTriples.add(triple);
+					}
+					else if (known && !getWrappedConnection().hasStatement(triple.getSubject(), triple.getPredicate(), triple.getObject(), false)) {
+						removedTriples.add(triple);
+					}
 				}
-			}
-			finally {
-				writingInferred = false;
-			}
-			sail.setEngineValid(true);
-			LOGGER.debug("Inferred {} statements from {} explicit statements in {}", inferred.size(), explicit.size(), stopwatch.getDisplay());
-		}
-		else {
-			List<Statement> inferred = engine.add(added);
-			writingInferred = true;
-			try {
-				for (Statement statement : inferred) {
-					getWrappedConnection().addInferredStatement(statement.getSubject(), statement.getPredicate(), statement.getObject());
+				RuleEngine.Update update = engine.update(removedTriples, addedTriples);
+				if (update.complete()) {
+					getWrappedConnection().clearInferred();
+					deferred.clear();
 				}
+				else {
+					for (Statement statement : update.removed()) {
+						getWrappedConnection().removeInferredStatement(statement.getSubject(), statement.getPredicate(), statement.getObject());
+						deferred.remove(statement);
+					}
+				}
+				addInferred(update.added());
+				LOGGER.debug("Removed {} and added {} explicit statements, removed {} and added {} inferred statements "
+							 + "(deleted {}, derived again {}{}) in {}", removedTriples.size(), addedTriples.size(), update.removed().size(),
+						update.added().size(), update.overdeleted(), update.rederived(), update.complete() ? ", inferred anew" : "",
+						stopwatch.getDisplay());
 			}
-			finally {
-				writingInferred = false;
-			}
-			LOGGER.debug("Inferred {} statements from {} added statements in {}", inferred.size(), added.size(), stopwatch.getDisplay());
 		}
-		added.clear();
-		removed = false;
+		finally {
+			writingInferred = false;
+		}
+		touched.clear();
+		cleared = false;
+		if (Boolean.getBoolean(VERIFY_PROPERTY)) verify(engine);
 		super.flushUpdates();
+	}
+
+	private void addInferred(List<Statement> statements) {
+		for (Statement statement : statements) {
+			if (removedInTransaction.contains(statement)) {
+				deferred.add(statement);
+			}
+			else {
+				getWrappedConnection().addInferredStatement(statement.getSubject(), statement.getPredicate(), statement.getObject());
+			}
+		}
+	}
+
+	private List<Statement> getExplicitStatements() {
+		List<Statement> explicit = new ArrayList<>();
+		try (CloseableIteration<? extends Statement, SailException> statements =
+					 getWrappedConnection().getStatements(null, null, null, false)) {
+			while (statements.hasNext()) explicit.add(statements.next());
+		}
+		return explicit;
+	}
+
+	/**
+	 * Compares the engine with an engine that infers everything anew from the explicit statements of the store, and
+	 * the statements of the store with the ones of the engine.
+	 */
+	private void verify(RuleEngine engine) {
+		RuleEngine fresh = new RuleEngine(engine.getRuleSet());
+		fresh.load(getExplicitStatements());
+		Set<Statement> expected = fresh.getStatements();
+		Set<Statement> actual = engine.getStatements();
+		Set<Statement> stored = getStoredTriples();
+		stored.addAll(deferred);
+		boolean engineEqual = expected.equals(actual);
+		boolean helpersEqual = fresh.describeAllStatements().equals(engine.describeAllStatements());
+		boolean storeEqual = expected.equals(stored);
+		if (engineEqual && helpersEqual && storeEqual) {
+			sail.verified();
+			return;
+		}
+		sail.verifyFailed();
+		LOGGER.error("RULESET-VERIFY FAILED: engine {}, helper statements {}, store {}; missing in engine {}, "
+					 + "too many in engine {}, missing in store {}, too many in store {}",
+				engineEqual ? "ok" : "differs", helpersEqual ? "ok" : "differ", storeEqual ? "ok" : "differs",
+				sample(expected, actual), sample(actual, expected), sample(expected, stored), sample(stored, expected));
+	}
+
+	/**
+	 * Compares the committed statements of the store with the engine (some changes only show after the commit).
+	 */
+	private void verifyCommitted() {
+		Set<Statement> actual = sail.getEngine().getStatements();
+		Set<Statement> stored = getStoredTriples();
+		if (actual.equals(stored)) {
+			sail.verified();
+			return;
+		}
+		sail.verifyFailed();
+		LOGGER.error("RULESET-VERIFY FAILED after commit: missing in store {}, too many in store {}",
+				sample(actual, stored), sample(stored, actual));
+	}
+
+	private Set<Statement> getStoredTriples() {
+		Set<Statement> stored = new HashSet<>();
+		try (CloseableIteration<? extends Statement, SailException> statements =
+					 getWrappedConnection().getStatements(null, null, null, true)) {
+			while (statements.hasNext()) {
+				stored.add(RuleEngine.canonical(statements.next()));
+			}
+		}
+		return stored;
+	}
+
+	private static String sample(Set<Statement> all, Set<Statement> without) {
+		List<Statement> missing = new ArrayList<>();
+		for (Statement statement : all) {
+			if (!without.contains(statement)) missing.add(statement);
+		}
+		return missing.size() + " " + missing.subList(0, Math.min(5, missing.size()));
 	}
 
 	@Override
 	public void commit() throws SailException {
 		try {
 			super.commit();
+			boolean changed = engineChanged;
 			engineChanged = false;
+			addDeferred();
+			// only for a transaction that changed something: others may commit while another one is writing
+			if (changed && Boolean.getBoolean(VERIFY_PROPERTY) && sail.isEngineValid()) verifyCommitted();
 		}
 		finally {
 			if (engineChanged) sail.setEngineValid(false);
 			engineChanged = false;
+			removedInTransaction.clear();
+			deferred.clear();
 			unlock();
+		}
+	}
+
+	/**
+	 * Adds the inferred statements whose triple was removed as explicit statement in the committed transaction, in a
+	 * transaction of their own, see the comment of this class.
+	 */
+	private void addDeferred() {
+		if (deferred.isEmpty()) return;
+		boolean done = false;
+		writingInferred = true;
+		try {
+			getWrappedConnection().begin();
+			for (Statement statement : deferred) {
+				getWrappedConnection().addInferredStatement(statement.getSubject(), statement.getPredicate(), statement.getObject());
+			}
+			getWrappedConnection().commit();
+			done = true;
+		}
+		finally {
+			writingInferred = false;
+			if (!done) {
+				// the store lacks statements the engine knows, the next change has to infer everything anew
+				sail.setEngineValid(false);
+				LOGGER.error("Could not add {} inferred statements after the commit", deferred.size());
+				if (getWrappedConnection().isActive()) getWrappedConnection().rollback();
+			}
 		}
 	}
 
@@ -155,8 +344,10 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 			// the engine may have taken changes that are not committed now
 			if (engineChanged) sail.setEngineValid(false);
 			engineChanged = false;
-			added.clear();
-			removed = false;
+			touched.clear();
+			removedInTransaction.clear();
+			deferred.clear();
+			cleared = false;
 			unlock();
 		}
 	}
@@ -169,8 +360,10 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 		finally {
 			if (locked) {
 				if (engineChanged) sail.setEngineValid(false);
-				added.clear();
-				removed = false;
+				touched.clear();
+				removedInTransaction.clear();
+				deferred.clear();
+				cleared = false;
 				unlock();
 			}
 		}

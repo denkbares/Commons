@@ -19,6 +19,7 @@
 
 package com.denkbares.semanticcore.inference.rules;
 
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 import org.eclipse.rdf4j.sail.NotifyingSail;
@@ -28,8 +29,8 @@ import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 
 /**
  * Forward chaining inferencer for RDF4J with a rule set in the .pie format of GraphDB (see {@link PieRuleSet}), e.g.
- * OWL-Horst. The inferred statements are materialized in the underlying store as inferred statements. Adding
- * statements infers incrementally; removing statements infers everything anew from the explicit statements.
+ * OWL-Horst. The inferred statements are materialized in the underlying store as inferred statements. Adding and
+ * removing statements is incremental, see {@link RuleEngine#update}.
  * <p>
  * Write transactions are serialized, as the {@link RuleEngine} keeps the closure of the committed state.
  *
@@ -80,5 +81,33 @@ public class RuleSetInferencer extends NotifyingSailWrapper {
 
 	void setEngineValid(boolean engineValid) {
 		this.engineValid = engineValid;
+	}
+
+	private static final AtomicInteger verifications = new AtomicInteger();
+	private static final AtomicInteger verifyFailures = new AtomicInteger();
+
+	static void verified() {
+		verifications.incrementAndGet();
+	}
+
+	static void verifyFailed() {
+		verifications.incrementAndGet();
+		verifyFailures.incrementAndGet();
+	}
+
+	/**
+	 * The number of updates compared with inferring everything anew in this JVM, see
+	 * {@link RuleSetInferencerConnection#VERIFY_PROPERTY}.
+	 */
+	public static int getVerifications() {
+		return verifications.get();
+	}
+
+	/**
+	 * The number of updates that differed from inferring everything anew in this JVM, see
+	 * {@link RuleSetInferencerConnection#VERIFY_PROPERTY}.
+	 */
+	public static int getVerifyFailures() {
+		return verifyFailures.get();
 	}
 }

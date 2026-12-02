@@ -1,0 +1,97 @@
+# Regel-Engine für RDF4J (`inference/rules`)
+
+Eigene Vorwärtsinferenz für RDF4J-Stores, damit Rulesets wie OWL-Horst ohne GraphDB laufen. Genutzt von den Configs
+`OWL_HORST_RDF4J_OPTIMIZED` und `OWL_HORST_RDF4J_OPTIMIZED_WITH_PROPERTY_CHAINS` (MemoryStore mit den Optimizern der
+`*_RDF4J_OPTIMIZED`-Profile).
+
+## Bausteine
+
+| Klasse | Aufgabe |
+|---|---|
+| `PieRuleSet` | liest Regeldateien im `.pie`-Format von GraphDB: Prefixe, Axiome, Regeln mit Prämissen, `[Constraint a != b]`, `[Context <iri>]` (Hilfs-Statements), `[Cut]` wird ignoriert |
+| `RuleEngine` | hält alle Statements (explizit, inferiert, Hilfskontexte) in eigenen Int-Indizes (je Kontext Prädikat→Subjekt→Objekte und Prädikat→Objekt→Subjekte) und berechnet die Hülle |
+| `RuleSetInferencer` | Sail-Schicht über dem Store, eine Engine je Repository, Schreibtransaktionen nacheinander |
+| `RuleSetInferencerConnection` | sammelt die Änderungen einer Transaktion und schreibt die inferierten Statements in den Store |
+| `RuleSetInferencerConfig` / `…Factory` | Sail-Konfiguration (`des:RuleSetInferencer`, Regeldatei als Klassenpfad-Ressource) |
+
+Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, aus GraphDBs
+`builtin_Rules-horst-optimized-with-property-chains.pie` übernommen (mit und ohne die Chain-Regeln), dazu Regel `rdf1`
+(jedes Prädikat ist `rdf:Property`), die GraphDB intern anwendet.
+
+## Ablauf
+
+- **Laden** (`load`): alle expliziten Statements und die Axiome, dann semi-naiv: Jedes neue Statement wird gegen jede
+  passende Prämisse jeder Regel gelegt, die übrigen Prämissen werden mit allen bekannten Statements verbunden (die
+  Prämisse mit den wenigsten Kandidaten zuerst). Inferierte Statements mit Literal als Subjekt werden wie bei GraphDB
+  nicht abgeleitet.
+- **Hinzufügen** (`add`, `update`): nur die neuen Statements laufen durch die Regeln.
+- **Entfernen** (`update`): Delete and Rederive (DRed).
+  1. *Überlöschen:* Ausgehend von den entfernten expliziten Statements wird alles markiert, was mit ihrer Hilfe
+     ableitbar war, auch über andere markierte Statements, berechnet auf dem Stand vor dem Entfernen. Explizite
+     Statements und Axiome werden nie markiert. Regelinstanzen, deren Folgerung eine ihrer eigenen Prämissen ist,
+     werden nicht verfolgt: Sie stützen ein Statement nie allein, weil der letzte Schritt einer kürzesten Herleitung
+     das Statement nicht selbst benutzt. Beispiel: `proton_TransitiveOver` mit dem Axiom
+     `rdf:type psys:transitiveOver rdfs:subClassOf` leitet `y rdf:type c` aus `y rdf:type c` und `c rdfs:subClassOf c`
+     ab. Ein entferntes `x rdf:type c` markiert `c rdf:type rdfs:Class` (Range von `rdf:type`), dann
+     `c rdfs:subClassOf c` (`rdfs8_10`); über diese Instanzen würden danach alle `y rdf:type c` und alles, was daran
+     hängt, markiert. Ebenso bei jeder transitiven Property `t` über `d t d`. Am Taurok-Wiki markierten 7 entfernte
+     Statements so 21 456 statt 64.
+  2. Die markierten Statements kommen aus den Indizes.
+  3. *Neu ableiten:* Für jedes markierte Statement wird geprüft, ob eine Regel es aus den verbliebenen Statements in
+     einem Schritt ableitet (Konsequenz mit dem Statement unifizieren, Prämissen suchen). Die so gefundenen werden
+     wieder eingefügt, von ihnen aus läuft die normale Vorwärtsinferenz.
+  4. Gemeldet werden nur die Unterschiede: zu entfernende inferierte Statements (markiert und nicht wieder abgeleitet)
+     und neue, darunter entfernte explizite Statements, die weiter gelten (wieder abgeleitet oder Axiom).
+
+  Würde Schritt 1 mehr als die Hälfte aller Statements markieren (mindestens 1000, Systemproperty
+  `semanticcore.ruleset.overdeleteMinimum`), rechnet die Engine stattdessen alles neu. Lange Listen in den Indizes
+  (mehr als 32 Werte) führen eine Positionstabelle, Entfernen ist damit linear in der Zahl der markierten Statements
+  (200 000 Instanzen einer Klasse: Oberklasse entfernen 0,47 s, alles neu laden 1,2 s).
+- **Werte:** Die Engine führt jeden Wert in kanonischer Form (`RuleEngine.canonical`). RDF4Js `MemIRI` ist unter den
+  Werten seiner Factory nur sich selbst gleich; vor dem Fix in `OptimizedMemValueFactory` (denkbares-Commons 73dd63f)
+  konnte eine Factory bei parallelem Anlegen zwei Instanzen derselben IRI haben. Das Wörterbuch vergisst Werte nicht
+  einzeln; hält es mehr als drei Werte je Statement plus 10 000 (Systemproperty `semanticcore.ruleset.compactMinimum`),
+  baut sich die Engine aus ihren expliziten Statements neu auf. Am Store ändert das nichts.
+
+## Connection und Transaktionen
+
+- RDF4J meldet dieselbe Änderung unter Umständen mehrfach, z. B. ein zweites `remove` desselben Statements, solange
+  in der Transaktion nicht gelesen wurde. Die Meldungen werden deshalb nicht gegeneinander aufgerechnet: Je Tripel
+  zählt die letzte gemeldete Änderung (hinzugefügt, oder entfernt, sofern es in keinem anderen Kontext mehr explizit
+  besteht).
+- Lesen in der Transaktion löst `flushUpdates` aus; die Engine wird dann mehrmals je Transaktion aktualisiert.
+- `clear(...)` meldet die entfernten Statements einzeln (die Connection ist Listener); die Connection rechnet danach
+  trotzdem alles neu.
+- **Isolation:** Mit `SNAPSHOT` oder `SERIALIZABLE` ändert eine Transaktion den Stand ihres Beginns, die Engine kennt
+  aber den zuletzt committeten. Solche Transaktionen nehmen die Schreibsperre deshalb schon bei `begin`. Der Standard
+  `SNAPSHOT_READ` braucht das nicht. Die Sperre ist je Thread wiedereintrittsfähig: Zwei überlappende
+  `SNAPSHOT`-Schreibtransaktionen im selben Thread sind nicht geschützt.
+
+## Fallen in RDF4J (4.3.15)
+
+- **Explizit entfernen + inferiert hinzufügen in einer Transaktion:** Der MemoryStore verliert das Statement beim
+  Commit ganz, in beiden Reihenfolgen und auch mit `flushUpdates` dazwischen. Davon betroffen ist jedes explizit
+  entfernte Statement, das weiter gilt. Die Connection schreibt solche inferierten Statements deshalb nach dem Commit
+  in einer zweiten, kurzen Transaktion (`deferred`). Bis dahin fehlen sie, für andere Leser kurz und für die eigene
+  Transaktion bis zum Commit. Der umgekehrte Fall (explizit hinzufügen, inferiert entfernen) ist unproblematisch.
+
+## Prüfen und Testen
+
+- Systemproperty `semanticcore.ruleset.verify=true`: Jede Aktualisierung wird gegen eine frisch geladene Engine
+  verglichen (inklusive Hilfs-Statements), dazu der Store innerhalb der Transaktion und nach dem Commit (nur bei
+  Transaktionen, die etwas geändert haben). Unterschiede werden als `RULESET-VERIFY FAILED` geloggt und gezählt
+  (`RuleSetInferencer.getVerifyFailures()`). Nur für Tests, verdoppelt die Arbeit je Commit.
+- `RuleEngineUpdateTest`: Zufallsvergleich gegen die volle Neuberechnung mit allen Konstrukten der Regeln, Blank Nodes
+  und getypten Literalen, je Ruleset 150 Ontologien × 25 Schritte, auch mit erzwungenem Rückfall auf die volle
+  Neuberechnung; lange Listen; Verdichtung des Wörterbuchs. Gegenprobe mit absichtlich eingebauten Fehlern (kein
+  Neuableiten, Hilfskontexte nicht löschen, Store-Protokoll falsch, Prüfung ohne Variablen-Prädikat, Löschen ohne
+  Folgeschritte): alle rot.
+- `RuleSetInferencerTest.randomTransactionsInARepository…` (beide Rulesets): 200 Transaktionen mit Entfernen,
+  Hinzufügen, wiederholten Änderungen, Lesen zwischendurch, Statements in zwei Kontexten, Rollback und `clear`.
+- `RuleSetInferencerTransactionTest`: dasselbe Statement mehrfach in einer Transaktion, Lesen zwischen Änderungen,
+  explizite Axiome, zwei Connections mit `SNAPSHOT_READ`, `SNAPSHOT` und `SERIALIZABLE`, Prüfung bei lesenden
+  Connections. Mit der früheren Aufrechnung der Meldungen schlagen er und der Zufallstest fehl.
+- `RuleSetIncrementalEditTest` (KnowWE-SSP, KnowWE-Plugin-CBX): Taurok-Test-Wiki mit diesem Ruleset, Änderungen an
+  TSM, Locations-Tabelle, Turtle, Kabeln und Fehlerbildern, Seiten löschen und neu anlegen, mehrere Seiten in einem
+  Compile und Zufallsrunden; nach jedem Compile Prüfung wie oben und Vergleich mit GraphDB `OWL_HORST_OPTIMIZED` auf
+  denselben expliziten Statements.

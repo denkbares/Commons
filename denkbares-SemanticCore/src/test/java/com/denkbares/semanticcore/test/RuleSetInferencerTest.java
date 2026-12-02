@@ -43,6 +43,7 @@ import com.denkbares.semanticcore.config.OwlHorstRdf4jOptimizedPropertyChainsCon
 import com.denkbares.semanticcore.inference.rules.PieRuleSet;
 import com.denkbares.semanticcore.inference.rules.RuleEngine;
 import com.denkbares.semanticcore.inference.rules.RuleSetInferencer;
+import com.denkbares.semanticcore.inference.rules.RuleSetInferencerConnection;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -207,6 +208,88 @@ public class RuleSetInferencerTest {
 		finally {
 			repository.shutDown();
 		}
+	}
+
+	/**
+	 * Random transactions on a repository: removals and additions, statements added and removed again in the same
+	 * transaction, the same statement in two contexts, rollbacks and clears. After each transaction the repository
+	 * has to hold exactly what inferring everything anew from its explicit statements gives, and the verification of
+	 * the connection must not have found a difference.
+	 */
+	@Test
+	public void randomTransactionsInARepository() {
+		randomTransactionsInARepository(OwlHorstRdf4jOptimizedConfig.RULE_SET);
+	}
+
+	@Test
+	public void randomTransactionsInARepositoryWithPropertyChains() {
+		randomTransactionsInARepository(OwlHorstRdf4jOptimizedPropertyChainsConfig.RULE_SET);
+	}
+
+	private void randomTransactionsInARepository(String ruleSet) {
+		System.setProperty(RuleSetInferencerConnection.VERIFY_PROPERTY, "true");
+		int failuresBefore = RuleSetInferencer.getVerifyFailures();
+		int verificationsBefore = RuleSetInferencer.getVerifications();
+		SailRepository repository = new SailRepository(new RuleSetInferencer(new MemoryStore(), ruleSet));
+		repository.init();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			Random random = new Random(4711);
+			IRI context = iri("context");
+			connection.add(randomOntology(random));
+			List<Statement> pool = randomOntology(new Random(42));
+			for (int step = 0; step < 200; step++) {
+				connection.begin();
+				List<Statement> current = new ArrayList<>();
+				connection.getStatements(null, null, null, false).forEach(current::add);
+				for (int i = random.nextInt(6); i > 0 && !current.isEmpty(); i--) {
+					Statement statement = current.get(random.nextInt(current.size()));
+					connection.remove(statement.getSubject(), statement.getPredicate(), statement.getObject(), statement.getContext());
+					// RDF4J reports a second remove again, as long as nothing is read in between
+					if (random.nextInt(6) == 0) connection.remove(statement.getSubject(), statement.getPredicate(), statement.getObject());
+					if (random.nextInt(6) == 0) connection.add(statement);
+					if (random.nextInt(4) == 0) connection.hasStatement(null, null, null, true); // flushes the changes
+				}
+				for (int i = random.nextInt(6); i > 0; i--) {
+					Statement statement = pool.get(random.nextInt(pool.size()));
+					if (random.nextInt(5) == 0) {
+						// also in a context: removing it from one context must keep it
+						connection.add(statement, context);
+					}
+					connection.add(statement);
+					if (random.nextInt(6) == 0) connection.add(statement);
+					if (random.nextInt(8) == 0) connection.remove(statement);
+					if (random.nextInt(8) == 0) connection.remove(statement);
+					if (random.nextInt(4) == 0) connection.hasStatement(null, null, null, true); // flushes the changes
+				}
+				if (random.nextInt(25) == 0) connection.clear(context);
+				if (random.nextInt(10) == 0) {
+					connection.rollback();
+				}
+				else {
+					connection.commit();
+				}
+				assertEquals("step " + step, inferAnew(connection, ruleSet), triples(connection, true));
+			}
+		}
+		finally {
+			repository.shutDown();
+			System.clearProperty(RuleSetInferencerConnection.VERIFY_PROPERTY);
+		}
+		assertTrue(RuleSetInferencer.getVerifications() > verificationsBefore);
+		assertEquals(failuresBefore, RuleSetInferencer.getVerifyFailures());
+	}
+
+	private static Set<Statement> inferAnew(RepositoryConnection connection, String ruleSet) {
+		RuleEngine engine = new RuleEngine(PieRuleSet.fromResource(ruleSet));
+		engine.load(triples(connection, false));
+		return engine.getStatements();
+	}
+
+	private static Set<Statement> triples(RepositoryConnection connection, boolean includeInferred) {
+		Set<Statement> triples = new HashSet<>();
+		connection.getStatements(null, null, null, includeInferred)
+				.forEach(statement -> triples.add(RuleEngine.canonical(statement)));
+		return triples;
 	}
 
 	private static List<Statement> randomOntology(Random random) {
