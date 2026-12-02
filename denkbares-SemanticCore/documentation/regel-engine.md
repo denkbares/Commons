@@ -12,6 +12,7 @@ Eigene Vorwärtsinferenz für RDF4J-Stores, damit Rulesets wie OWL-Horst ohne Gr
 | `RuleEngine` | hält alle Statements (explizit, inferiert, Hilfskontexte) in eigenen Int-Indizes (je Kontext Prädikat→Subjekt→Objekte und Prädikat→Objekt→Subjekte) und berechnet die Hülle |
 | `RuleSetInferencer` | Sail-Schicht über dem Store, eine Engine je Repository, Schreibtransaktionen nacheinander |
 | `RuleSetInferencerConnection` | sammelt die Änderungen einer Transaktion und schreibt die inferierten Statements in den Store |
+| `RuleSetVerifier` | für Tests: vergleicht jede Aktualisierung mit der vollen Neuberechnung (siehe unten) |
 | `RuleSetInferencerConfig` / `…Factory` | Sail-Konfiguration (`des:RuleSetInferencer`, Regeldatei als Klassenpfad-Ressource) |
 
 Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, aus GraphDBs
@@ -24,7 +25,7 @@ Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, 
   passende Prämisse jeder Regel gelegt, die übrigen Prämissen werden mit allen bekannten Statements verbunden (die
   Prämisse mit den wenigsten Kandidaten zuerst). Inferierte Statements mit Literal als Subjekt werden wie bei GraphDB
   nicht abgeleitet.
-- **Hinzufügen** (`add`, `update`): nur die neuen Statements laufen durch die Regeln.
+- **Hinzufügen** (`update`): nur die neuen Statements laufen durch die Regeln.
 - **Entfernen** (`update`): Delete and Rederive (DRed).
   1. *Überlöschen:* Ausgehend von den entfernten expliziten Statements wird alles markiert, was mit ihrer Hilfe
      ableitbar war, auch über andere markierte Statements, berechnet auf dem Stand vor dem Entfernen. Explizite
@@ -44,15 +45,15 @@ Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, 
   4. Gemeldet werden nur die Unterschiede: zu entfernende inferierte Statements (markiert und nicht wieder abgeleitet)
      und neue, darunter entfernte explizite Statements, die weiter gelten (wieder abgeleitet oder Axiom).
 
-  Würde Schritt 1 mehr als die Hälfte aller Statements markieren (mindestens 1000, Systemproperty
-  `semanticcore.ruleset.overdeleteMinimum`), rechnet die Engine stattdessen alles neu. Lange Listen in den Indizes
+  Würde Schritt 1 mehr als die Hälfte aller Statements markieren (mindestens 1000, im Konstruktor einstellbar),
+  rechnet die Engine stattdessen alles neu. Lange Listen in den Indizes
   (mehr als 32 Werte) führen eine Positionstabelle, Entfernen ist damit linear in der Zahl der markierten Statements
   (200 000 Instanzen einer Klasse: Oberklasse entfernen 0,47 s, alles neu laden 1,2 s).
 - **Werte:** Die Engine führt jeden Wert in kanonischer Form (`RuleEngine.canonical`). RDF4Js `MemIRI` ist unter den
   Werten seiner Factory nur sich selbst gleich; vor dem Fix in `OptimizedMemValueFactory` (denkbares-Commons 73dd63f)
   konnte eine Factory bei parallelem Anlegen zwei Instanzen derselben IRI haben. Das Wörterbuch vergisst Werte nicht
-  einzeln; hält es mehr als drei Werte je Statement plus 10 000 (Systemproperty `semanticcore.ruleset.compactMinimum`),
-  baut sich die Engine aus ihren expliziten Statements neu auf. Am Store ändert das nichts.
+  einzeln; hält es mehr als drei Werte je Statement plus 10 000 (im Konstruktor einstellbar), baut sich die Engine aus
+  ihren expliziten Statements neu auf. Am Store ändert das nichts.
 
 ## Connection und Transaktionen
 
@@ -61,13 +62,14 @@ Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, 
   letzte Meldung eines Tripels es hinzugefügt, ist es explizit; hat sie es entfernt, entscheidet der Store, denn es
   kann in einem anderen Kontext weiter (oder neu) explizit sein.
 - Lesen in der Transaktion löst `flushUpdates` aus; die Engine wird dann mehrmals je Transaktion aktualisiert.
-- `clear(...)` meldet die entfernten Statements einzeln (die Connection ist Listener); die Connection rechnet danach
-  trotzdem alles neu.
+- `clear(...)` meldet die entfernten Statements einzeln (die Connection ist Listener) und wird wie jedes Entfernen
+  inkrementell verarbeitet.
 - **Isolation:** Mit `SNAPSHOT` oder `SERIALIZABLE` ändert eine Transaktion den Stand ihres Beginns, die Engine kennt
   aber den zuletzt committeten. Hat seit dem Beginn eine andere Transaktion Änderungen committet, werden die
   Änderungen einer solchen Transaktion mit `SailConflictException` abgewiesen (wer zuerst committet, gewinnt); der
-  Aufrufer muss zurückrollen und es erneut versuchen. Lesende Transaktionen sperren nichts. Der Standard
-  `SNAPSHOT_READ` liest den zuletzt committeten Stand und ist nicht betroffen.
+  Aufrufer muss zurückrollen und es erneut versuchen. Als committet zählt eine Änderung erst, wenn auch die nach dem
+  Commit geschriebenen inferierten Statements (siehe unten) im Store sind. Lesende Transaktionen sperren nichts. Der
+  Standard `SNAPSHOT_READ` liest den zuletzt committeten Stand und ist nicht betroffen.
 
 ## Fallen in RDF4J (4.3.15)
 
@@ -79,10 +81,10 @@ Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, 
 
 ## Prüfen und Testen
 
-- Systemproperty `semanticcore.ruleset.verify=true`: Jede Aktualisierung wird gegen eine frisch geladene Engine
-  verglichen (inklusive Hilfs-Statements), dazu der Store innerhalb der Transaktion und nach dem Commit (nur bei
-  Transaktionen, die etwas geändert haben). Unterschiede werden als `RULESET-VERIFY FAILED` geloggt und gezählt
-  (`RuleSetInferencer.getVerifyFailures()`). Nur für Tests, verdoppelt die Arbeit je Commit.
+- `RuleSetVerifier`, Systemproperty `semanticcore.ruleset.verify=true`: Jede Aktualisierung wird gegen eine frisch
+  geladene Engine verglichen (inklusive Hilfs-Statements), dazu der Store innerhalb der Transaktion und nach dem Commit
+  (nur bei Transaktionen, die etwas geändert haben). Unterschiede werden als `RULESET-VERIFY FAILED` geloggt und
+  gezählt (`RuleSetVerifier.getFailures()`). Nur für Tests, verdoppelt die Arbeit je Commit.
 - `RuleEngineUpdateTest`: Zufallsvergleich gegen die volle Neuberechnung mit allen Konstrukten der Regeln, Blank Nodes
   und getypten Literalen, je Ruleset 150 Ontologien × 25 Schritte, auch mit erzwungenem Rückfall auf die volle
   Neuberechnung; lange Listen; Verdichtung des Wörterbuchs. Gegenprobe mit absichtlich eingebauten Fehlern (kein
@@ -93,9 +95,11 @@ Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, 
   dem Default-Graph oder nur aus dem Kontext), Rollback und `clear`.
 - `RuleSetInferencerTransactionTest`: dasselbe Statement mehrfach in einer Transaktion, Statements in mehreren
   Kontexten und aus einem entfernt, Lesen zwischen Änderungen, explizite Axiome, zwei Connections mit `SNAPSHOT_READ`,
-  `SNAPSHOT` und `SERIALIZABLE` (Konflikt), lesende Snapshot-Transaktion blockiert keinen Schreiber, Prüfung bei
-  lesenden Connections. Mit der früheren Aufrechnung der Meldungen, und mit einem Abgleich, der entfernte Tripel nur
-  für bekannte explizite Statements im Store nachschlägt, schlagen er und der Zufallstest fehl.
+  `SNAPSHOT` und `SERIALIZABLE` (Konflikt), Snapshot-Transaktion, die zwischen Commit und nachgeschriebenen
+  Statements beginnt (Konflikt), lesende Snapshot-Transaktion blockiert keinen Schreiber, Prüfung bei lesenden
+  Connections. Mit der früheren Aufrechnung der Meldungen, mit einem Abgleich, der entfernte Tripel nur für bekannte
+  explizite Statements im Store nachschlägt, und mit dem Commit-Zähler vor dem Nachschreiben schlagen er bzw. der
+  Zufallstest fehl. Gemeinsame Hilfen: `RuleSetTestSupport`.
 - `RuleSetIncrementalEditTest` (KnowWE-SSP, KnowWE-Plugin-CBX): Taurok-Test-Wiki mit diesem Ruleset, Änderungen an
   TSM, Locations-Tabelle, Turtle, Kabeln und Fehlerbildern, Seiten löschen und neu anlegen, mehrere Seiten in einem
   Compile und Zufallsrunden; nach jedem Compile Prüfung wie oben und Vergleich mit GraphDB `OWL_HORST_OPTIMIZED` auf

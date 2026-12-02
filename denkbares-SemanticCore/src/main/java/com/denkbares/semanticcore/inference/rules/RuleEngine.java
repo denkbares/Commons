@@ -55,7 +55,8 @@ import com.denkbares.semanticcore.inference.rules.PieRuleSet.Term;
  * Removing explicit statements is incremental, with "delete and rederive" ({@link #update}): first every statement
  * that may have been derived from a removed one is deleted (also via other deleted ones; rule instances that derive a
  * statement from itself are not followed), then the deleted statements that still have a derivation from the
- * remaining ones are derived again, with everything that follows from them. If the first step would delete more than half of all statements, the closure is computed anew.
+ * remaining ones are derived again, with everything that follows from them. If the first step would delete more than
+ * half of all statements, the closure is computed anew.
  * <p>
  * Inferred statements with a literal as subject or a non-IRI as predicate are not valid RDF; like GraphDB, they are
  * not derived.
@@ -70,21 +71,14 @@ import com.denkbares.semanticcore.inference.rules.PieRuleSet.Term;
 public final class RuleEngine {
 
 	private static final int VISIBLE = 0;
-	/**
-	 * System property: the incremental removal falls back to inferring everything anew if it would delete more than
-	 * half of all statements, but at least this number (default 1000).
-	 */
-	public static final String OVERDELETE_MINIMUM_PROPERTY = "semanticcore.ruleset.overdeleteMinimum";
-	/**
-	 * System property: the engine is built anew from its explicit statements if its dictionary holds more than three
-	 * values per statement plus this number of values (default 10000), see {@link #compactIfNeeded()}.
-	 */
-	public static final String COMPACT_MINIMUM_PROPERTY = "semanticcore.ruleset.compactMinimum";
+	private static final int DEFAULT_OVERDELETE_MINIMUM = 1000;
+	private static final int DEFAULT_COMPACT_MINIMUM = 10000;
 
 	private final PieRuleSet ruleSet;
-	private final int overdeleteMinimum = Integer.getInteger(OVERDELETE_MINIMUM_PROPERTY, 1000);
+	/** the removal falls back to inferring anew if it would delete more than half of all statements, but this many */
+	private final int overdeleteMinimum;
 	/** see {@link #compactIfNeeded()} */
-	private final int compactMinimum = Integer.getInteger(COMPACT_MINIMUM_PROPERTY, 10000);
+	private final int compactMinimum;
 	private final ValueFactory valueFactory = SimpleValueFactory.getInstance();
 
 	private final Map<Value, Integer> ids = new HashMap<>();
@@ -128,7 +122,19 @@ public final class RuleEngine {
 	private boolean found;
 
 	public RuleEngine(PieRuleSet ruleSet) {
+		this(ruleSet, DEFAULT_OVERDELETE_MINIMUM, DEFAULT_COMPACT_MINIMUM);
+	}
+
+	/**
+	 * @param overdeleteMinimum the removal falls back to inferring everything anew if it would delete more than half of
+	 *                          all statements, but at least this number (default 1000)
+	 * @param compactMinimum    the engine is built anew from its explicit statements if its dictionary holds more than
+	 *                          three values per statement plus this number of values (default 10000)
+	 */
+	public RuleEngine(PieRuleSet ruleSet, int overdeleteMinimum, int compactMinimum) {
 		this.ruleSet = ruleSet;
+		this.overdeleteMinimum = overdeleteMinimum;
+		this.compactMinimum = compactMinimum;
 		clear();
 	}
 
@@ -147,7 +153,8 @@ public final class RuleEngine {
 	 * @param overdeleted the number of statements deleted in the first step (-1 if computed anew)
 	 * @param rederived   the number of them derived again (-1 if computed anew)
 	 */
-	public record Update(List<Statement> added, List<Statement> removed, boolean complete, int overdeleted, int rederived) {
+	public record Update(List<Statement> added, List<Statement> removed, boolean complete, int overdeleted,
+						 int rederived) {
 	}
 
 	/**
@@ -189,41 +196,19 @@ public final class RuleEngine {
 	}
 
 	/**
-	 * Takes the given explicit statements in addition and returns the statements that are inferred from them, that
-	 * were neither known nor inferred before.
-	 */
-	public synchronized List<Statement> add(Iterable<? extends Statement> explicitStatements) {
-		List<Fact> inferred = new ArrayList<>();
-		this.output = inferred;
-		try {
-			for (Statement statement : explicitStatements) {
-				addExplicit(statement);
-			}
-			run();
-		}
-		finally {
-			this.output = null;
-			queue.clear();
-		}
-		return toStatements(inferred);
-	}
-
-	/**
 	 * Removes the given explicit statements and adds the other given ones, and returns how the inferred statements
 	 * change. Removed statements that are not known as explicit statements are ignored. The removal is incremental
 	 * ("delete and rederive"), unless it would delete more than half of all statements.
 	 */
-	public synchronized Update update(Collection<? extends Statement> removedStatements, Collection<? extends Statement> addedStatements) {
+	public synchronized Update update(Collection<? extends Statement> removedStatements,
+									  Collection<? extends Statement> addedStatements) {
 		// the statements no longer explicit, and of them the ones to delete (axioms hold anyway)
 		List<Fact> unmarked = new ArrayList<>();
-		List<Fact> removed = new ArrayList<>();
 		for (Statement statement : removedStatements) {
 			Fact fact = find(statement);
-			if (fact == null || !explicit.remove(fact)) continue;
-			unmarked.add(fact);
-			if (!axiomFacts.contains(fact)) removed.add(fact);
+			if (fact != null && explicit.remove(fact)) unmarked.add(fact);
 		}
-		Set<Fact> deleted = overdelete(removed);
+		Set<Fact> deleted = overdelete(unmarked.stream().filter(fact -> !axiomFacts.contains(fact)).toList());
 		if (deleted == null) {
 			// too much would be deleted, inferring everything anew is cheaper
 			List<Statement> remaining = toStatements(explicit);
@@ -238,58 +223,75 @@ public final class RuleEngine {
 		int rederived;
 		this.output = derived;
 		try {
-			// rederive: the deleted statements that are still derivable, and all that follows from them
-			List<Fact> seeds = new ArrayList<>();
-			mode = Mode.CHECK;
-			for (Fact fact : deleted) {
-				if (isDerivable(fact)) seeds.add(fact);
-			}
-			mode = Mode.DERIVE;
-			for (Fact fact : seeds) {
-				if (graph(fact.graph).add(fact.s, fact.p, fact.o)) {
-					queue.add(fact.toArray());
-					if (fact.graph == VISIBLE) output.add(fact);
-				}
-			}
-			run();
-			rederived = 0;
-			for (Fact fact : deleted) {
-				if (graph(fact.graph).contains(fact.s, fact.p, fact.o)) rederived++;
-			}
-
-			// then the added statements
+			rederived = rederive(deleted);
 			for (Statement statement : addedStatements) {
 				addExplicit(statement);
 			}
 			run();
 		}
 		finally {
-			mode = Mode.DERIVE;
 			this.output = null;
 			queue.clear();
 		}
+		Update update = new Update(addedInferred(unmarked, deleted, derived), removedInferred(deleted), false,
+				deleted.size(), rederived);
+		compactIfNeeded();
+		return update;
+	}
 
-		// the deleted statements that are inferred again are still in the store as inferred statements, except the
-		// removed explicit ones: they and the removed explicit axioms are inferred statements now
-		Set<Fact> unmarkedSet = new HashSet<>(unmarked);
-		Set<Fact> reported = new HashSet<>();
-		List<Statement> addInferred = new ArrayList<>();
+	/**
+	 * Rederive step of "delete and rederive": the deleted statements that can be derived in one step from the remaining
+	 * ones are inserted again, and all that follows from them. Returns the number of deleted statements known again.
+	 */
+	private int rederive(Set<Fact> deleted) {
+		List<Fact> seeds = new ArrayList<>();
+		mode = Mode.CHECK;
+		try {
+			for (Fact fact : deleted) {
+				if (isDerivable(fact)) seeds.add(fact);
+			}
+		}
+		finally {
+			mode = Mode.DERIVE;
+		}
+		for (Fact fact : seeds) {
+			if (graph(fact.graph).add(fact.s, fact.p, fact.o)) {
+				queue.add(fact.toArray());
+				if (fact.graph == VISIBLE) output.add(fact);
+			}
+		}
+		run();
+		int rederived = 0;
+		for (Fact fact : deleted) {
+			if (graph(fact.graph).contains(fact.s, fact.p, fact.o)) rederived++;
+		}
+		return rederived;
+	}
+
+	/**
+	 * The inferred statements to add to the store: the new ones (the deleted ones derived again are still in the
+	 * store), and the removed explicit ones that still hold, derived again or axioms.
+	 */
+	private List<Statement> addedInferred(List<Fact> unmarked, Set<Fact> deleted, List<Fact> derived) {
+		List<Statement> added = new ArrayList<>();
 		for (Fact fact : derived) {
-			if ((!deleted.contains(fact) || unmarkedSet.contains(fact)) && reported.add(fact)) addInferred.add(statement(fact));
+			if (!deleted.contains(fact)) added.add(statement(fact));
 		}
 		for (Fact fact : unmarked) {
-			if (!explicit.contains(fact) && graph(VISIBLE).contains(fact.s, fact.p, fact.o) && reported.add(fact)) {
-				addInferred.add(statement(fact));
-			}
+			if (!explicit.contains(fact) && graph(VISIBLE).contains(fact.s, fact.p, fact.o)) added.add(statement(fact));
 		}
-		List<Statement> removeInferred = new ArrayList<>();
+		return added;
+	}
+
+	/**
+	 * The inferred statements to remove from the store: the deleted ones not derived again.
+	 */
+	private List<Statement> removedInferred(Set<Fact> deleted) {
+		List<Statement> removed = new ArrayList<>();
 		for (Fact fact : deleted) {
-			if (fact.graph == VISIBLE && !graph(VISIBLE).contains(fact.s, fact.p, fact.o)) {
-				removeInferred.add(statement(fact));
-			}
+			if (fact.graph == VISIBLE && !graph(VISIBLE).contains(fact.s, fact.p, fact.o)) removed.add(statement(fact));
 		}
-		compactIfNeeded();
-		return new Update(addInferred, removeInferred, false, deleted.size(), rederived);
+		return removed;
 	}
 
 	/**
@@ -343,7 +345,8 @@ public final class RuleEngine {
 	public synchronized Set<String> describeAllStatements() {
 		Set<String> lines = new HashSet<>();
 		graphs.forEach((graph, statements) -> statements.forEach((s, p, o) ->
-				lines.add((graph == VISIBLE ? "-" : values.get(graph)) + " " + values.get(s) + " " + values.get(p) + " " + values.get(o))));
+				lines.add((graph == VISIBLE ? "-" : values.get(graph)) + " " + values.get(s) + " " + values.get(p) + " "
+						  + values.get(o))));
 		return lines;
 	}
 
@@ -368,13 +371,16 @@ public final class RuleEngine {
 		}
 	}
 
-	private static void index(int[][] patterns, int ruleIndex, Map<Integer, Map<Integer, List<int[]>>> byPredicate, Map<Integer, List<int[]>> variables) {
+	private static void index(int[][] patterns, int ruleIndex, Map<Integer, Map<Integer, List<int[]>>> byPredicate,
+							  Map<Integer, List<int[]>> variables) {
 		for (int i = 0; i < patterns.length; i++) {
 			int graph = patterns[i][3];
 			int predicate = patterns[i][1];
 			int[] entry = { ruleIndex, i };
 			if (predicate > 0) {
-				byPredicate.computeIfAbsent(graph, k -> new HashMap<>()).computeIfAbsent(predicate, k -> new ArrayList<>()).add(entry);
+				byPredicate.computeIfAbsent(graph, k -> new HashMap<>())
+						.computeIfAbsent(predicate, k -> new ArrayList<>())
+						.add(entry);
 			}
 			else {
 				variables.computeIfAbsent(graph, k -> new ArrayList<>()).add(entry);
@@ -579,7 +585,8 @@ public final class RuleEngine {
 		CompiledRule rule = rules[ruleIndex];
 		int[] binding = new int[rule.variableCount];
 		int[] premise = rule.premises[premiseIndex];
-		if (!bind(premise[0], triple[1], binding) || !bind(premise[1], triple[2], binding) || !bind(premise[2], triple[3], binding)) {
+		if (!bind(premise[0], triple[1], binding) || !bind(premise[1], triple[2], binding)
+			|| !bind(premise[2], triple[3], binding)) {
 			return;
 		}
 		if (!rule.constraintsHold(binding)) return;
@@ -597,7 +604,9 @@ public final class RuleEngine {
 			}
 			for (int[] consequence : rule.consequences) {
 				int graph = consequence[3];
-				int s = value(consequence[0], binding), p = value(consequence[1], binding), o = value(consequence[2], binding);
+				int s = value(consequence[0], binding);
+				int p = value(consequence[1], binding);
+				int o = value(consequence[2], binding);
 				if (mode == Mode.DERIVE) derive(graph, s, p, o);
 				else if (!isPremise(rule, binding, graph, s, p, o)) markDeleted(graph, s, p, o);
 			}
@@ -632,7 +641,8 @@ public final class RuleEngine {
 		used[next] = false;
 	}
 
-	private void match(CompiledRule rule, int[] binding, boolean[] used, int matched, int[] premise, Graph graph, int p, int s, int o) {
+	private void match(CompiledRule rule, int[] binding, boolean[] used, int matched, int[] premise, Graph graph,
+					   int p, int s, int o) {
 		if (s != 0) {
 			IntList objects = graph.objects(p, s);
 			if (objects == null) return;
@@ -756,7 +766,8 @@ public final class RuleEngine {
 
 		private int[] compile(Pattern3 pattern, Map<String, Integer> variables) {
 			int graph = pattern.context() == null ? VISIBLE : id(valueFactory.createIRI(pattern.context()));
-			return new int[] { term(pattern.subject(), variables), term(pattern.predicate(), variables), term(pattern.object(), variables), graph };
+			return new int[] { term(pattern.subject(), variables), term(pattern.predicate(), variables),
+					term(pattern.object(), variables), graph };
 		}
 
 		private int term(Term term, Map<String, Integer> variables) {

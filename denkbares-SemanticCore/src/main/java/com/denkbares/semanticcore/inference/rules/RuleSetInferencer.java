@@ -19,7 +19,6 @@
 
 package com.denkbares.semanticcore.inference.rules;
 
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -44,6 +43,8 @@ public class RuleSetInferencer extends NotifyingSailWrapper {
 	private RuleEngine engine;
 	/** false, if the engine does not know the committed statements, e.g. after a rollback */
 	private volatile boolean engineValid = false;
+	/** counts the committed transactions that changed the inferred statements */
+	private final AtomicLong committedVersion = new AtomicLong();
 	final ReentrantLock writeLock = new ReentrantLock(true);
 
 	public RuleSetInferencer(String ruleSetResource) {
@@ -84,42 +85,15 @@ public class RuleSetInferencer extends NotifyingSailWrapper {
 		this.engineValid = engineValid;
 	}
 
-	/** counts the committed transactions that changed the inferred statements */
-	private final AtomicLong committedVersion = new AtomicLong();
-
 	long getCommittedVersion() {
 		return committedVersion.get();
 	}
 
+	/**
+	 * Notes that a transaction committed changes of the inferred statements, see the snapshot isolation in
+	 * {@link RuleSetInferencerConnection}.
+	 */
 	void committed() {
 		committedVersion.incrementAndGet();
-	}
-
-	private static final AtomicInteger verifications = new AtomicInteger();
-	private static final AtomicInteger verifyFailures = new AtomicInteger();
-
-	static void verified() {
-		verifications.incrementAndGet();
-	}
-
-	static void verifyFailed() {
-		verifications.incrementAndGet();
-		verifyFailures.incrementAndGet();
-	}
-
-	/**
-	 * The number of updates compared with inferring everything anew in this JVM, see
-	 * {@link RuleSetInferencerConnection#VERIFY_PROPERTY}.
-	 */
-	public static int getVerifications() {
-		return verifications.get();
-	}
-
-	/**
-	 * The number of updates that differed from inferring everything anew in this JVM, see
-	 * {@link RuleSetInferencerConnection#VERIFY_PROPERTY}.
-	 */
-	public static int getVerifyFailures() {
-		return verifyFailures.get();
 	}
 }

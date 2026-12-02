@@ -67,12 +67,12 @@ public class RuleEngineUpdateTest {
 
 	@Test
 	public void randomUpdatesHorst() {
-		randomUpdates(OwlHorstRdf4jOptimizedConfig.RULE_SET);
+		randomUpdates(OwlHorstRdf4jOptimizedConfig.RULE_SET, 1000);
 	}
 
 	@Test
 	public void randomUpdatesHorstWithPropertyChains() {
-		randomUpdates(OwlHorstRdf4jOptimizedPropertyChainsConfig.RULE_SET);
+		randomUpdates(OwlHorstRdf4jOptimizedPropertyChainsConfig.RULE_SET, 1000);
 	}
 
 	/**
@@ -80,14 +80,8 @@ public class RuleEngineUpdateTest {
 	 */
 	@Test
 	public void randomUpdatesWithFallback() {
-		System.setProperty(RuleEngine.OVERDELETE_MINIMUM_PROPERTY, "0");
-		try {
-			int complete = randomUpdates(OwlHorstRdf4jOptimizedPropertyChainsConfig.RULE_SET);
-			assertTrue("no update fell back to inferring everything anew", complete > 0);
-		}
-		finally {
-			System.clearProperty(RuleEngine.OVERDELETE_MINIMUM_PROPERTY);
-		}
+		int complete = randomUpdates(OwlHorstRdf4jOptimizedPropertyChainsConfig.RULE_SET, 0);
+		assertTrue("no update fell back to inferring everything anew", complete > 0);
 	}
 
 	/**
@@ -134,30 +128,24 @@ public class RuleEngineUpdateTest {
 	 */
 	@Test
 	public void valuesOfRemovedStatementsAreDropped() {
-		System.setProperty(RuleEngine.COMPACT_MINIMUM_PROPERTY, "100");
-		try {
-			PieRuleSet ruleSet = PieRuleSet.fromResource(OwlHorstRdf4jOptimizedConfig.RULE_SET);
-			RuleEngine engine = new RuleEngine(ruleSet);
-			Statement type = vf.createStatement(iri("x"), RDF.TYPE, iri("A"));
-			Statement subClass = vf.createStatement(iri("A"), RDFS.SUBCLASSOF, iri("B"));
-			Statement label = vf.createStatement(iri("x"), RDFS.LABEL, vf.createLiteral("label 0"));
-			engine.load(List.of(type, subClass, label));
-			int max = 0;
-			for (int i = 1; i <= 2000; i++) {
-				Statement next = vf.createStatement(iri("x"), RDFS.LABEL, vf.createLiteral("label " + i));
-				RuleEngine.Update update = engine.update(List.of(label), List.of(next));
-				assertFalse(update.complete());
-				label = next;
-				max = Math.max(max, engine.getValueCount());
-			}
-			assertTrue("the dictionary grew to " + max + " values", max < 2 * (3 * engine.size() + 100) + 200);
-			RuleEngine fresh = new RuleEngine(ruleSet);
-			fresh.load(List.of(type, subClass, label));
-			assertEquals(fresh.describeAllStatements(), engine.describeAllStatements());
+		PieRuleSet ruleSet = PieRuleSet.fromResource(OwlHorstRdf4jOptimizedConfig.RULE_SET);
+		RuleEngine engine = new RuleEngine(ruleSet, 1000, 100);
+		Statement type = vf.createStatement(iri("x"), RDF.TYPE, iri("A"));
+		Statement subClass = vf.createStatement(iri("A"), RDFS.SUBCLASSOF, iri("B"));
+		Statement label = vf.createStatement(iri("x"), RDFS.LABEL, vf.createLiteral("label 0"));
+		engine.load(List.of(type, subClass, label));
+		int max = 0;
+		for (int i = 1; i <= 2000; i++) {
+			Statement next = vf.createStatement(iri("x"), RDFS.LABEL, vf.createLiteral("label " + i));
+			RuleEngine.Update update = engine.update(List.of(label), List.of(next));
+			assertFalse(update.complete());
+			label = next;
+			max = Math.max(max, engine.getValueCount());
 		}
-		finally {
-			System.clearProperty(RuleEngine.COMPACT_MINIMUM_PROPERTY);
-		}
+		assertTrue("the dictionary grew to " + max + " values", max < 2 * (3 * engine.size() + 100) + 200);
+		RuleEngine fresh = new RuleEngine(ruleSet);
+		fresh.load(List.of(type, subClass, label));
+		assertEquals(fresh.describeAllStatements(), engine.describeAllStatements());
 	}
 
 	/**
@@ -198,14 +186,17 @@ public class RuleEngineUpdateTest {
 		assertTrue(update.removed().contains(vf.createStatement(iri("y"), iri("p"), iri("x"))));
 	}
 
-	private int randomUpdates(String ruleSetResource) {
+	/**
+	 * @param overdeleteMinimum see {@link RuleEngine#RuleEngine(PieRuleSet, int, int)}
+	 */
+	private int randomUpdates(String ruleSetResource, int overdeleteMinimum) {
 		PieRuleSet ruleSet = PieRuleSet.fromResource(ruleSetResource);
 		int incremental = 0, complete = 0;
 		for (int seed = 0; seed < SEEDS; seed++) {
 			Random random = new Random(seed);
 			Set<Statement> explicit = new LinkedHashSet<>();
 			for (int i = 0; i < 20 + random.nextInt(20); i++) explicit.add(randomStatement(random));
-			RuleEngine engine = new RuleEngine(ruleSet);
+			RuleEngine engine = new RuleEngine(ruleSet, overdeleteMinimum, 10000);
 			Set<Statement> store = new HashSet<>(engine.load(explicit));
 			for (int step = 0; step < STEPS; step++) {
 				List<Statement> current = new ArrayList<>(explicit);

@@ -19,7 +19,6 @@
 
 package com.denkbares.semanticcore.test;
 
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
@@ -38,14 +37,16 @@ import org.eclipse.rdf4j.model.vocabulary.RDFS;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
-import org.eclipse.rdf4j.sail.memory.MemoryStore;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.NotifyingSailConnection;
+import org.eclipse.rdf4j.sail.SailConnectionListener;
 import org.junit.Test;
 
 import com.denkbares.semanticcore.config.OwlHorstRdf4jOptimizedConfig;
 import com.denkbares.semanticcore.inference.rules.PieRuleSet;
 import com.denkbares.semanticcore.inference.rules.RuleEngine;
 import com.denkbares.semanticcore.inference.rules.RuleSetInferencer;
-import com.denkbares.semanticcore.inference.rules.RuleSetInferencerConnection;
+import com.denkbares.semanticcore.inference.rules.RuleSetVerifier;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -283,6 +284,59 @@ public class RuleSetInferencerTransactionTest {
 	}
 
 	/**
+	 * A transaction with snapshot isolation that begins after a commit, but before the inferred statements that are
+	 * added after it (see {@link com.denkbares.semanticcore.inference.rules.RuleSetInferencerConnection}), does not see
+	 * them; its changes are therefore refused as conflict, too.
+	 */
+	@Test
+	public void snapshotBeginningBeforeTheDeferredStatements() {
+		SailRepository repository = repository();
+		try (RepositoryConnection first = repository.getConnection(); RepositoryConnection second = repository.getConnection()) {
+			first.add(AB);
+			first.add(XA);
+			first.add(XB);
+			NotifyingSailConnection sailConnection = (NotifyingSailConnection) ((SailRepositoryConnection) first).getSailConnection();
+			boolean[] committing = { false };
+			boolean[] begun = { false };
+			sailConnection.addConnectionListener(new SailConnectionListener() {
+				@Override
+				public void statementAdded(Statement statement) {
+					// the inferred statement added after the commit: begin a snapshot transaction right before it
+					if (committing[0] && !begun[0] && statement.getSubject().equals(X) && statement.getObject().equals(B)) {
+						begun[0] = true;
+						second.begin(IsolationLevels.SNAPSHOT);
+						read(second);
+					}
+				}
+
+				@Override
+				public void statementRemoved(Statement statement) {
+				}
+			});
+			first.begin();
+			first.remove(XB); // still derivable, so it is added again as inferred statement after the commit
+			committing[0] = true;
+			first.commit();
+			committing[0] = false;
+			assertTrue("the test did not reach the deferred statement", begun[0]);
+			boolean conflict = false;
+			try {
+				second.remove(AB);
+				second.commit();
+			}
+			catch (RepositoryException e) {
+				conflict = true;
+				second.rollback();
+			}
+			assertTrue("the snapshot transaction was not refused", conflict);
+			assertEquals(inferAnew(first), triples(first, true));
+		}
+		finally {
+			repository.shutDown();
+		}
+	}
+
+	/**
 	 * A transaction with snapshot isolation that only reads does not block writers.
 	 */
 	@Test
@@ -327,8 +381,8 @@ public class RuleSetInferencerTransactionTest {
 	 */
 	@Test
 	public void verificationOnlyForWritingTransactions() {
-		System.setProperty(RuleSetInferencerConnection.VERIFY_PROPERTY, "true");
-		int failures = RuleSetInferencer.getVerifyFailures();
+		System.setProperty(RuleSetVerifier.VERIFY_PROPERTY, "true");
+		int failures = RuleSetVerifier.getFailures();
 		SailRepository repository = repository();
 		try (RepositoryConnection writer = repository.getConnection(); RepositoryConnection reader = repository.getConnection()) {
 			writer.add(XA);
@@ -339,11 +393,11 @@ public class RuleSetInferencerTransactionTest {
 			read(reader);
 			reader.commit();
 			writer.commit();
-			assertEquals(failures, RuleSetInferencer.getVerifyFailures());
+			assertEquals(failures, RuleSetVerifier.getFailures());
 		}
 		finally {
 			repository.shutDown();
-			System.clearProperty(RuleSetInferencerConnection.VERIFY_PROPERTY);
+			System.clearProperty(RuleSetVerifier.VERIFY_PROPERTY);
 		}
 	}
 
@@ -367,9 +421,7 @@ public class RuleSetInferencerTransactionTest {
 	}
 
 	private static SailRepository repository() {
-		SailRepository repository = new SailRepository(new RuleSetInferencer(new MemoryStore(), OwlHorstRdf4jOptimizedConfig.RULE_SET));
-		repository.init();
-		return repository;
+		return RuleSetTestSupport.repository(OwlHorstRdf4jOptimizedConfig.RULE_SET);
 	}
 
 	private static void read(RepositoryConnection connection) {
@@ -377,15 +429,11 @@ public class RuleSetInferencerTransactionTest {
 	}
 
 	private static Set<Statement> inferAnew(RepositoryConnection connection) {
-		RuleEngine engine = new RuleEngine(PieRuleSet.fromResource(OwlHorstRdf4jOptimizedConfig.RULE_SET));
-		engine.load(triples(connection, false));
-		return engine.getStatements();
+		return RuleSetTestSupport.inferAnew(connection, OwlHorstRdf4jOptimizedConfig.RULE_SET);
 	}
 
 	private static Set<Statement> triples(RepositoryConnection connection, boolean includeInferred) {
-		Set<Statement> triples = new HashSet<>();
-		connection.getStatements(null, null, null, includeInferred).forEach(statement -> triples.add(RuleEngine.canonical(statement)));
-		return triples;
+		return RuleSetTestSupport.triples(connection, includeInferred);
 	}
 
 	private static IRI iri(String name) {

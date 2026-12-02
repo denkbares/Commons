@@ -44,7 +44,7 @@ import com.denkbares.semanticcore.config.OwlHorstRdf4jOptimizedPropertyChainsCon
 import com.denkbares.semanticcore.inference.rules.PieRuleSet;
 import com.denkbares.semanticcore.inference.rules.RuleEngine;
 import com.denkbares.semanticcore.inference.rules.RuleSetInferencer;
-import com.denkbares.semanticcore.inference.rules.RuleSetInferencerConnection;
+import com.denkbares.semanticcore.inference.rules.RuleSetVerifier;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -169,7 +169,7 @@ public class RuleSetInferencerTest {
 				int to = Math.min(shuffled.size(), from + 1 + random.nextInt(20));
 				List<Statement> portion = shuffled.subList(from, to);
 				actual.addAll(portion);
-				actual.addAll(engine.add(portion));
+				actual.addAll(engine.update(List.of(), portion).added());
 				from = to;
 			}
 			assertEquals(expected, actual);
@@ -228,9 +228,9 @@ public class RuleSetInferencerTest {
 	}
 
 	private void randomTransactionsInARepository(String ruleSet) {
-		System.setProperty(RuleSetInferencerConnection.VERIFY_PROPERTY, "true");
-		int failuresBefore = RuleSetInferencer.getVerifyFailures();
-		int verificationsBefore = RuleSetInferencer.getVerifications();
+		System.setProperty(RuleSetVerifier.VERIFY_PROPERTY, "true");
+		int failuresBefore = RuleSetVerifier.getFailures();
+		int verificationsBefore = RuleSetVerifier.getVerifications();
 		SailRepository repository = new SailRepository(new RuleSetInferencer(new MemoryStore(), ruleSet));
 		repository.init();
 		try (RepositoryConnection connection = repository.getConnection()) {
@@ -271,28 +271,15 @@ public class RuleSetInferencerTest {
 				else {
 					connection.commit();
 				}
-				assertEquals("step " + step, inferAnew(connection, ruleSet), triples(connection, true));
+				assertEquals("step " + step, RuleSetTestSupport.inferAnew(connection, ruleSet), RuleSetTestSupport.triples(connection, true));
 			}
 		}
 		finally {
 			repository.shutDown();
-			System.clearProperty(RuleSetInferencerConnection.VERIFY_PROPERTY);
+			System.clearProperty(RuleSetVerifier.VERIFY_PROPERTY);
 		}
-		assertTrue(RuleSetInferencer.getVerifications() > verificationsBefore);
-		assertEquals(failuresBefore, RuleSetInferencer.getVerifyFailures());
-	}
-
-	private static Set<Statement> inferAnew(RepositoryConnection connection, String ruleSet) {
-		RuleEngine engine = new RuleEngine(PieRuleSet.fromResource(ruleSet));
-		engine.load(triples(connection, false));
-		return engine.getStatements();
-	}
-
-	private static Set<Statement> triples(RepositoryConnection connection, boolean includeInferred) {
-		Set<Statement> triples = new HashSet<>();
-		connection.getStatements(null, null, null, includeInferred)
-				.forEach(statement -> triples.add(RuleEngine.canonical(statement)));
-		return triples;
+		assertTrue(RuleSetVerifier.getVerifications() > verificationsBefore);
+		assertEquals(failuresBefore, RuleSetVerifier.getFailures());
 	}
 
 	private static List<Statement> randomOntology(Random random) {
