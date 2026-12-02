@@ -64,6 +64,8 @@ Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, 
 - Lesen in der Transaktion löst `flushUpdates` aus; die Engine wird dann mehrmals je Transaktion aktualisiert.
 - `clear(...)` meldet die entfernten Statements einzeln (die Connection ist Listener) und wird wie jedes Entfernen
   inkrementell verarbeitet.
+- Scheitert ein Commit, bleibt die Transaktion, wie RDF4J sie lässt, aktiv: mit den Änderungen, die die Engine
+  übernommen hat, und mit der Schreibsperre, bis ein weiterer Commit gelingt oder `rollback()`/`close()` sie beenden.
 - **Isolation:** Mit `SNAPSHOT` oder `SERIALIZABLE` ändert eine Transaktion den Stand ihres Beginns, die Engine kennt
   aber den zuletzt committeten. Hat seit dem Beginn eine andere Transaktion Änderungen committet, werden die
   Änderungen einer solchen Transaktion mit `SailConflictException` abgewiesen (wer zuerst committet, gewinnt); der
@@ -78,6 +80,10 @@ Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, 
   entfernte Statement, das weiter gilt. Die Connection schreibt solche inferierten Statements deshalb nach dem Commit
   in einer zweiten, kurzen Transaktion (`deferred`). Bis dahin fehlen sie, für andere Leser kurz und für die eigene
   Transaktion bis zum Commit. Der umgekehrte Fall (explizit hinzufügen, inferiert entfernen) ist unproblematisch.
+- **Connection mit offenem Ergebnis schließen:** RDF4J wirft „Connection closed before all iterations were closed“,
+  GraphDB nicht. `TupleQueryResult.close()` (das Ergebnis von `SemanticCore.sparqlSelect`) schloss erst die Connection,
+  dann das Ergebnis; mit RDF4J-Rulesets scheiterte das bei jedem nicht zu Ende gelesenen Ergebnis (aufgefallen im
+  DataFolder-Bau). Jetzt wird erst das Ergebnis geschlossen (`TupleQueryResultCloseTest`).
 
 ## Prüfen und Testen
 
@@ -96,8 +102,8 @@ Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, 
 - `RuleSetInferencerTransactionTest`: dasselbe Statement mehrfach in einer Transaktion, Statements in mehreren
   Kontexten und aus einem entfernt, Lesen zwischen Änderungen, explizite Axiome, zwei Connections mit `SNAPSHOT_READ`,
   `SNAPSHOT` und `SERIALIZABLE` (Konflikt), Snapshot-Transaktion, die zwischen Commit und nachgeschriebenen
-  Statements beginnt (Konflikt), lesende Snapshot-Transaktion blockiert keinen Schreiber, Prüfung bei lesenden
-  Connections. Mit der früheren Aufrechnung der Meldungen, mit einem Abgleich, der entfernte Tripel nur für bekannte
+  Statements beginnt (Konflikt), lesende Snapshot-Transaktion blockiert keinen Schreiber, gescheiterter Commit mit
+  anschließendem erneutem Commit bzw. Rollback (ein zweiter Schreiber wartet), Prüfung bei lesenden Connections. Mit der früheren Aufrechnung der Meldungen, mit einem Abgleich, der entfernte Tripel nur für bekannte
   explizite Statements im Store nachschlägt, und mit dem Commit-Zähler vor dem Nachschreiben schlagen er bzw. der
   Zufallstest fehl. Gemeinsame Hilfen: `RuleSetTestSupport`.
 - `RuleSetIncrementalEditTest` (KnowWE-SSP, KnowWE-Plugin-CBX): Taurok-Test-Wiki mit diesem Ruleset, Änderungen an

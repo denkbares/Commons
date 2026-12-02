@@ -27,10 +27,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.iteration.Iterations;
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.sail.SailConflictException;
+import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailConnectionListener;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
@@ -157,7 +159,7 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 	}
 
 	private void inferAnew(Stopwatch stopwatch) {
-		List<Statement> explicit = RuleSetVerifier.explicitStatements(getWrappedConnection());
+		List<Statement> explicit = explicitStatements(getWrappedConnection());
 		List<Statement> inferred = sail.getEngine().load(explicit);
 		getWrappedConnection().clearInferred();
 		deferred.clear();
@@ -197,6 +199,14 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 				stopwatch.getDisplay());
 	}
 
+	/**
+	 * All explicit statements of the given connection.
+	 */
+	@SuppressWarnings("deprecation") // Iterations, for the iterations of the sail API of RDF4J 4.3
+	static List<Statement> explicitStatements(SailConnection connection) {
+		return Iterations.asList(connection.getStatements(null, null, null, false));
+	}
+
 	private boolean isExplicitInStore(Statement triple) {
 		return getWrappedConnection().hasStatement(triple.getSubject(), triple.getPredicate(), triple.getObject(), false);
 	}
@@ -216,12 +226,15 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 		getWrappedConnection().addInferredStatement(statement.getSubject(), statement.getPredicate(), statement.getObject());
 	}
 
+	/**
+	 * Commits the transaction. If the commit fails, the transaction stays as it is (RDF4J keeps it active), with the
+	 * changes the engine took and the write lock, until a further commit succeeds or {@link #rollback()} or
+	 * {@link #close()} ends it.
+	 */
 	@Override
 	public void commit() throws SailException {
-		boolean committed = false;
+		super.commit();
 		try {
-			super.commit();
-			committed = true;
 			try {
 				addDeferred();
 			}
@@ -235,7 +248,7 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 			}
 		}
 		finally {
-			endTransaction(committed);
+			endTransaction(true);
 		}
 	}
 

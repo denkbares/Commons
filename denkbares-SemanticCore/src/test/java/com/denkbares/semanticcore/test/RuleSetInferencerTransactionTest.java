@@ -18,9 +18,9 @@
  */
 
 package com.denkbares.semanticcore.test;
-
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -39,7 +39,13 @@ import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
+import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailConnectionListener;
+import org.eclipse.rdf4j.sail.SailException;
+import org.eclipse.rdf4j.sail.helpers.NotifyingSailWrapper;
+import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
+import org.eclipse.rdf4j.sail.inferencer.InferencerConnectionWrapper;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.Test;
 
 import com.denkbares.semanticcore.config.OwlHorstRdf4jOptimizedConfig;
@@ -51,6 +57,7 @@ import com.denkbares.semanticcore.inference.rules.RuleSetVerifier;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 /**
  * Transactions on a repository with the {@link RuleSetInferencer} that touch the same statement several times, read
@@ -333,6 +340,85 @@ public class RuleSetInferencerTransactionTest {
 		}
 		finally {
 			repository.shutDown();
+		}
+	}
+
+	/**
+	 * A failed commit leaves the transaction as it is, with the write lock: another writer waits until a further commit
+	 * succeeds or a rollback ends the transaction, and the store is right afterwards in both cases.
+	 */
+	@Test
+	public void failedCommit() throws Exception {
+		for (boolean retry : List.of(true, false)) {
+			FailingStore store = new FailingStore();
+			RuleSetInferencer inferencer = new RuleSetInferencer(store, OwlHorstRdf4jOptimizedConfig.RULE_SET);
+			SailRepository repository = new SailRepository(inferencer);
+			repository.init();
+			try (RepositoryConnection reader = repository.getConnection()) {
+				reader.add(AB);
+				reader.add(XA);
+				reader.add(XB);
+				AtomicReference<Throwable> failure = new AtomicReference<>();
+				Thread writer = new Thread(() -> {
+					try (RepositoryConnection connection = repository.getConnection()) {
+						connection.add(iri("w"), RDF.TYPE, A);
+					}
+					catch (Throwable e) {
+						failure.set(e);
+					}
+				});
+				try (SailConnection connection = inferencer.getConnection()) {
+					connection.begin();
+					connection.removeStatements(X, RDF.TYPE, B); // still derivable: added as inferred statement after the commit
+					connection.addStatement(iri("y"), RDF.TYPE, A);
+					store.failNextCommit.set(true);
+					try {
+						connection.commit();
+						fail("the commit did not fail");
+					}
+					catch (SailException expected) {
+						// the transaction stays active
+					}
+					writer.start();
+					writer.join(300);
+					assertTrue("the other writer did not wait for the failed transaction", writer.isAlive());
+					if (retry) connection.commit();
+					else connection.rollback();
+				}
+				writer.join(10_000);
+				assertFalse(writer.isAlive());
+				if (failure.get() != null) throw new AssertionError(failure.get());
+				String name = retry ? "commit again" : "rollback";
+				assertEquals(name, inferAnew(reader), triples(reader, true));
+				assertEquals(name, retry, reader.hasStatement(iri("y"), RDF.TYPE, A, false));
+				assertEquals(name, !retry, reader.hasStatement(X, RDF.TYPE, B, false));
+				assertTrue(name, reader.hasStatement(X, RDF.TYPE, B, true));
+			}
+			finally {
+				repository.shutDown();
+			}
+		}
+	}
+
+	/**
+	 * A memory store whose next commit fails once (before the store commits anything).
+	 */
+	private static final class FailingStore extends NotifyingSailWrapper {
+		private final AtomicBoolean failNextCommit = new AtomicBoolean();
+
+		private FailingStore() {
+			super(new MemoryStore());
+		}
+
+		@Override
+		public NotifyingSailConnection getConnection() throws SailException {
+			return new InferencerConnectionWrapper((InferencerConnection) super.getConnection()) {
+				@Override
+				public void commit() throws SailException {
+					if (failNextCommit.getAndSet(false)) throw new SailException("the commit fails (test)");
+					super.commit();
+				}
+			};
 		}
 	}
 

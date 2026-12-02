@@ -26,10 +26,9 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.Iterations;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.sail.SailConnection;
-import org.eclipse.rdf4j.sail.SailException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -79,7 +78,7 @@ public final class RuleSetVerifier {
 	 */
 	static void verifyUpdate(RuleEngine engine, SailConnection connection, Collection<Statement> notStoredYet) {
 		RuleEngine fresh = new RuleEngine(engine.getRuleSet());
-		fresh.load(explicitStatements(connection));
+		fresh.load(RuleSetInferencerConnection.explicitStatements(connection));
 		Set<Statement> expected = fresh.getStatements();
 		Set<Statement> actual = engine.getStatements();
 		Set<Statement> stored = storedStatements(connection);
@@ -111,20 +110,11 @@ public final class RuleSetVerifier {
 		return ok;
 	}
 
-	static List<Statement> explicitStatements(SailConnection connection) {
-		List<Statement> explicit = new ArrayList<>();
-		try (CloseableIteration<? extends Statement, SailException> statements =
-					 connection.getStatements(null, null, null, false)) {
-			while (statements.hasNext()) explicit.add(statements.next());
-		}
-		return explicit;
-	}
-
+	@SuppressWarnings("deprecation") // Iterations, for the iterations of the sail API of RDF4J 4.3
 	private static Set<Statement> storedStatements(SailConnection connection) {
 		Set<Statement> stored = new HashSet<>();
-		try (CloseableIteration<? extends Statement, SailException> statements =
-					 connection.getStatements(null, null, null, true)) {
-			while (statements.hasNext()) stored.add(RuleEngine.canonical(statements.next()));
+		for (Statement statement : Iterations.asList(connection.getStatements(null, null, null, true))) {
+			stored.add(RuleEngine.canonical(statement));
 		}
 		return stored;
 	}
