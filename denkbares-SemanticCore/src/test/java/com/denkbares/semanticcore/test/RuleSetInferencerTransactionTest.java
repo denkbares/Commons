@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.model.vocabulary.OWL;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RDFS;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
+import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.Test;
@@ -62,7 +63,7 @@ public class RuleSetInferencerTransactionTest {
 
 	private static final ValueFactory vf = SimpleValueFactory.getInstance();
 	private static final String NS = "urn:t:";
-	private static final IRI A = iri("A"), B = iri("B"), C = iri("C"), X = iri("x"), CONTEXT = iri("context");
+	private static final IRI A = iri("A"), B = iri("B"), C = iri("C"), X = iri("x"), CONTEXT = iri("context"), CONTEXT2 = iri("context2");
 	private static final Statement BC = vf.createStatement(B, RDFS.SUBCLASSOF, C);
 	private static final Statement AB = vf.createStatement(A, RDFS.SUBCLASSOF, B);
 	private static final Statement XA = vf.createStatement(X, RDF.TYPE, A);
@@ -117,6 +118,52 @@ public class RuleSetInferencerTransactionTest {
 			c.remove(B, RDFS.SUBCLASSOF, C);
 			c.add(BC);
 		});
+	}
+
+	/**
+	 * A statement in several contexts, removed from one of them: the last reported change is a removal, but the
+	 * statement is still explicit.
+	 */
+	@Test
+	public void statementInSeveralContexts() {
+		assertScenario("new: add in context, add in default graph, remove from default graph", c -> {
+		}, c -> {
+			c.add(BC, CONTEXT);
+			c.add(BC);
+			c.remove(BC, (Resource) null);
+		});
+		assertScenario("new: add in default graph, add in context, remove from context", c -> {
+		}, c -> {
+			c.add(BC);
+			c.add(BC, CONTEXT);
+			c.remove(BC, CONTEXT);
+		});
+		assertScenario("new: add in two contexts, remove from one", c -> {
+		}, c -> {
+			c.add(BC, CONTEXT, CONTEXT2);
+			c.remove(BC, CONTEXT2);
+		});
+		assertScenario("existing in context: add in default graph, remove from context", c -> c.add(BC, CONTEXT), c -> {
+			c.add(BC);
+			c.remove(BC, CONTEXT);
+		});
+		assertScenario("existing in context: remove from it, add in default graph and other context, remove from default graph",
+				c -> c.add(BC, CONTEXT), c -> {
+					c.remove(BC, CONTEXT);
+					c.add(BC);
+					c.add(BC, CONTEXT2);
+					c.remove(BC, (Resource) null);
+				});
+		assertScenario("existing in default graph and context: remove everywhere, add in context and default graph, remove from default graph",
+				c -> {
+					c.add(BC);
+					c.add(BC, CONTEXT);
+				}, c -> {
+					c.remove(B, RDFS.SUBCLASSOF, C);
+					c.add(BC, CONTEXT);
+					c.add(BC);
+					c.remove(BC, (Resource) null);
+				});
 	}
 
 	/**
@@ -199,8 +246,8 @@ public class RuleSetInferencerTransactionTest {
 
 	/**
 	 * A second transaction begins and reads, then a first one commits a change in another thread, then the second
-	 * one changes something. With snapshot isolation the second transaction holds the lock of the inferencer from
-	 * its begin, so the first one waits.
+	 * one changes something. With snapshot isolation the second one works on the state before the first commit, so
+	 * its changes are refused with a conflict; with the default isolation they are applied to the latest state.
 	 */
 	@Test
 	public void overlappingTransactions() throws Exception {
@@ -211,30 +258,67 @@ public class RuleSetInferencerTransactionTest {
 					first.add(XA);
 					second.begin(level);
 					read(second);
-					AtomicReference<Throwable> failure = new AtomicReference<>();
-					Thread other = new Thread(() -> {
-						try {
-							first.add(AB);
-						}
-						catch (Throwable e) {
-							failure.set(e);
-						}
-					});
-					other.start();
-					other.join(200); // with snapshot isolation it waits for the second transaction
-					if (remove) second.remove(XA);
-					else second.add(iri("y"), RDF.TYPE, A);
-					second.commit();
-					other.join(10_000);
-					assertFalse(other.isAlive());
-					if (failure.get() != null) throw new AssertionError(failure.get());
+					inOtherThread(() -> first.add(AB));
+					boolean conflict = false;
+					try {
+						if (remove) second.remove(XA);
+						else second.add(iri("y"), RDF.TYPE, A);
+						second.commit();
+					}
+					catch (RepositoryException e) {
+						conflict = true;
+						second.rollback();
+					}
+					assertEquals(level + ", remove " + remove + ": conflict", level != IsolationLevels.SNAPSHOT_READ, conflict);
 					assertEquals(level + ", remove " + remove, inferAnew(first), triples(first, true));
+					// and both go on as usual
+					second.add(iri("z2"), RDF.TYPE, A);
+					assertEquals(level + ", remove " + remove + ", afterwards", inferAnew(first), triples(first, true));
 				}
 				finally {
 					repository.shutDown();
 				}
 			}
 		}
+	}
+
+	/**
+	 * A transaction with snapshot isolation that only reads does not block writers.
+	 */
+	@Test
+	public void readingSnapshotDoesNotBlockWriters() throws Exception {
+		SailRepository repository = repository();
+		try (RepositoryConnection reader = repository.getConnection(); RepositoryConnection writer = repository.getConnection()) {
+			reader.begin(IsolationLevels.SNAPSHOT);
+			read(reader);
+			long start = System.currentTimeMillis();
+			inOtherThread(() -> writer.add(AB));
+			assertTrue(System.currentTimeMillis() - start < 5_000);
+			reader.commit();
+			assertEquals(inferAnew(writer), triples(writer, true));
+		}
+		finally {
+			repository.shutDown();
+		}
+	}
+
+	/**
+	 * Runs the given action in another thread and waits for it (at most 10 s).
+	 */
+	private static void inOtherThread(Runnable action) throws InterruptedException {
+		AtomicReference<Throwable> failure = new AtomicReference<>();
+		Thread thread = new Thread(() -> {
+			try {
+				action.run();
+			}
+			catch (Throwable e) {
+				failure.set(e);
+			}
+		});
+		thread.start();
+		thread.join(10_000);
+		assertFalse("the other thread is blocked", thread.isAlive());
+		if (failure.get() != null) throw new AssertionError(failure.get());
 	}
 
 	/**

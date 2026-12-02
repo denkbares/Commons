@@ -516,10 +516,11 @@ public final class RuleEngine {
 	 * derivation of a statement does not use the statement itself. Deleting statements need not follow it. Example:
 	 * <tt>proton_TransitiveOver</tt> with the axiom <tt>rdf:type psys:transitiveOver rdfs:subClassOf</tt> derives
 	 * <tt>y rdf:type c</tt> from <tt>y rdf:type c</tt> and <tt>c rdfs:subClassOf c</tt>. Removing one
-	 * <tt>x rdf:type c</tt> deletes <tt>c rdf:type rdfs:Class</tt> (range of <tt>rdf:type</tt>), then
+	 * <tt>c rdfs:subClassOf d</tt> deletes <tt>c rdf:type rdfs:Class</tt> (domain of <tt>rdfs:subClassOf</tt>), then
 	 * <tt>c rdfs:subClassOf c</tt> (<tt>rdfs8_10</tt>), and following these instances would then delete every
 	 * <tt>y rdf:type c</tt> and all that depends on it; likewise for every transitive property <tt>t</tt> via
-	 * <tt>d t d</tt>.
+	 * <tt>d t d</tt>, and for properties after every removed statement with the property as predicate
+	 * (<tt>p rdf:type rdf:Property</tt>, <tt>p rdfs:subPropertyOf p</tt>).
 	 */
 	private static boolean isPremise(CompiledRule rule, int[] binding, int graph, int s, int p, int o) {
 		for (int[] premise : rule.premises) {

@@ -32,10 +32,11 @@ Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, 
      werden nicht verfolgt: Sie stützen ein Statement nie allein, weil der letzte Schritt einer kürzesten Herleitung
      das Statement nicht selbst benutzt. Beispiel: `proton_TransitiveOver` mit dem Axiom
      `rdf:type psys:transitiveOver rdfs:subClassOf` leitet `y rdf:type c` aus `y rdf:type c` und `c rdfs:subClassOf c`
-     ab. Ein entferntes `x rdf:type c` markiert `c rdf:type rdfs:Class` (Range von `rdf:type`), dann
+     ab. Ein entferntes `c rdfs:subClassOf d` markiert `c rdf:type rdfs:Class` (Domain von `rdfs:subClassOf`), dann
      `c rdfs:subClassOf c` (`rdfs8_10`); über diese Instanzen würden danach alle `y rdf:type c` und alles, was daran
-     hängt, markiert. Ebenso bei jeder transitiven Property `t` über `d t d`. Am Taurok-Wiki markierten 7 entfernte
-     Statements so 21 456 statt 64.
+     hängt, markiert. Ebenso bei jeder transitiven Property `t` über `d t d`, und bei Properties nach jedem entfernten
+     Statement mit ihr als Prädikat (`p rdf:type rdf:Property`, `p rdfs:subPropertyOf p`). Am Taurok-Wiki markierten 7
+     entfernte Statements ohne diese Regel 21 456 statt 64.
   2. Die markierten Statements kommen aus den Indizes.
   3. *Neu ableiten:* Für jedes markierte Statement wird geprüft, ob eine Regel es aus den verbliebenen Statements in
      einem Schritt ableitet (Konsequenz mit dem Statement unifizieren, Prämissen suchen). Die so gefundenen werden
@@ -56,16 +57,17 @@ Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, 
 ## Connection und Transaktionen
 
 - RDF4J meldet dieselbe Änderung unter Umständen mehrfach, z. B. ein zweites `remove` desselben Statements, solange
-  in der Transaktion nicht gelesen wurde. Die Meldungen werden deshalb nicht gegeneinander aufgerechnet: Je Tripel
-  zählt die letzte gemeldete Änderung (hinzugefügt, oder entfernt, sofern es in keinem anderen Kontext mehr explizit
-  besteht).
+  in der Transaktion nicht gelesen wurde. Die Meldungen werden deshalb nicht gegeneinander aufgerechnet. Hat die
+  letzte Meldung eines Tripels es hinzugefügt, ist es explizit; hat sie es entfernt, entscheidet der Store, denn es
+  kann in einem anderen Kontext weiter (oder neu) explizit sein.
 - Lesen in der Transaktion löst `flushUpdates` aus; die Engine wird dann mehrmals je Transaktion aktualisiert.
 - `clear(...)` meldet die entfernten Statements einzeln (die Connection ist Listener); die Connection rechnet danach
   trotzdem alles neu.
 - **Isolation:** Mit `SNAPSHOT` oder `SERIALIZABLE` ändert eine Transaktion den Stand ihres Beginns, die Engine kennt
-  aber den zuletzt committeten. Solche Transaktionen nehmen die Schreibsperre deshalb schon bei `begin`. Der Standard
-  `SNAPSHOT_READ` braucht das nicht. Die Sperre ist je Thread wiedereintrittsfähig: Zwei überlappende
-  `SNAPSHOT`-Schreibtransaktionen im selben Thread sind nicht geschützt.
+  aber den zuletzt committeten. Hat seit dem Beginn eine andere Transaktion Änderungen committet, werden die
+  Änderungen einer solchen Transaktion mit `SailConflictException` abgewiesen (wer zuerst committet, gewinnt); der
+  Aufrufer muss zurückrollen und es erneut versuchen. Lesende Transaktionen sperren nichts. Der Standard
+  `SNAPSHOT_READ` liest den zuletzt committeten Stand und ist nicht betroffen.
 
 ## Fallen in RDF4J (4.3.15)
 
@@ -87,10 +89,13 @@ Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, 
   Neuableiten, Hilfskontexte nicht löschen, Store-Protokoll falsch, Prüfung ohne Variablen-Prädikat, Löschen ohne
   Folgeschritte): alle rot.
 - `RuleSetInferencerTest.randomTransactionsInARepository…` (beide Rulesets): 200 Transaktionen mit Entfernen,
-  Hinzufügen, wiederholten Änderungen, Lesen zwischendurch, Statements in zwei Kontexten, Rollback und `clear`.
-- `RuleSetInferencerTransactionTest`: dasselbe Statement mehrfach in einer Transaktion, Lesen zwischen Änderungen,
-  explizite Axiome, zwei Connections mit `SNAPSHOT_READ`, `SNAPSHOT` und `SERIALIZABLE`, Prüfung bei lesenden
-  Connections. Mit der früheren Aufrechnung der Meldungen schlagen er und der Zufallstest fehl.
+  Hinzufügen, wiederholten Änderungen, Lesen zwischendurch, Statements in zwei Kontexten (entfernt aus allen, nur aus
+  dem Default-Graph oder nur aus dem Kontext), Rollback und `clear`.
+- `RuleSetInferencerTransactionTest`: dasselbe Statement mehrfach in einer Transaktion, Statements in mehreren
+  Kontexten und aus einem entfernt, Lesen zwischen Änderungen, explizite Axiome, zwei Connections mit `SNAPSHOT_READ`,
+  `SNAPSHOT` und `SERIALIZABLE` (Konflikt), lesende Snapshot-Transaktion blockiert keinen Schreiber, Prüfung bei
+  lesenden Connections. Mit der früheren Aufrechnung der Meldungen, und mit einem Abgleich, der entfernte Tripel nur
+  für bekannte explizite Statements im Store nachschlägt, schlagen er und der Zufallstest fehl.
 - `RuleSetIncrementalEditTest` (KnowWE-SSP, KnowWE-Plugin-CBX): Taurok-Test-Wiki mit diesem Ruleset, Änderungen an
   TSM, Locations-Tabelle, Turtle, Kabeln und Fehlerbildern, Seiten löschen und neu anlegen, mehrere Seiten in einem
   Compile und Zufallsrunden; nach jedem Compile Prüfung wie oben und Vergleich mit GraphDB `OWL_HORST_OPTIMIZED` auf

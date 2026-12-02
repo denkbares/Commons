@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.common.transaction.IsolationLevel;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailConnectionListener;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
@@ -45,9 +46,10 @@ import com.denkbares.utils.Stopwatch;
  * Connection of the {@link RuleSetInferencer}: notes the triples whose explicit statements were added or removed in a
  * transaction and lets the engine update the inferred statements when the updates are flushed, see
  * {@link RuleEngine#update}. RDF4J may report the same change more than once (e.g. a second remove of the same
- * statement before the changes are flushed), so the changes do not cancel each other out; the last reported change of
- * a triple decides: added, or removed, unless it is still explicit in another context. If the engine does not know
- * the current state, or the transaction cleared statements, it infers everything anew from the explicit statements.
+ * statement before the changes are flushed), so the changes do not cancel each other out. If the last reported change
+ * of a triple added it, it is explicit now; if it removed it, the store decides, as the triple may still be explicit in
+ * another context. If the engine does not know the current state, or the transaction cleared statements, it infers
+ * everything anew from the explicit statements.
  * <p>
  * RDF4J's MemoryStore loses a statement that is removed as explicit statement and added as inferred statement in
  * the same transaction (in either order). Inferred statements whose triple was removed as explicit statement in the
@@ -55,9 +57,10 @@ import com.denkbares.utils.Stopwatch;
  * missing, also for the transaction itself.
  * <p>
  * With snapshot isolation ({@link IsolationLevels#SNAPSHOT}, {@link IsolationLevels#SERIALIZABLE}) a transaction
- * changes the state it began with, while the engine knows the latest committed state. Such transactions take the
- * write lock of the inferencer at their begin, not at their first change (the default {@link
- * IsolationLevels#SNAPSHOT_READ} reads the latest committed state and needs no such lock).
+ * changes the state it began with, while the engine knows the latest committed state. If another transaction
+ * committed changes after such a transaction began, its changes are refused with a {@link SailConflictException}
+ * (first committer wins), the caller has to roll back and retry. The default {@link IsolationLevels#SNAPSHOT_READ}
+ * reads the latest committed state and is not affected.
  * <p>
  * With the system property <tt>semanticcore.ruleset.verify=true</tt>, every update is compared with inferring
  * everything anew, and the store with the engine. Differences are logged as errors and counted, see
@@ -87,6 +90,8 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 	private boolean locked = false;
 	/** true if the engine took changes of the running transaction */
 	private boolean engineChanged = false;
+	/** for a transaction with snapshot isolation: the committed version of the inferencer at its begin, else -1 */
+	private long snapshotVersion = -1;
 
 	RuleSetInferencerConnection(RuleSetInferencer sail, InferencerConnection connection) {
 		super(connection);
@@ -112,18 +117,18 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 
 	@Override
 	public void begin() throws SailException {
-		lockForIsolation(sail.getDefaultIsolationLevel());
 		super.begin();
+		beganWith(sail.getDefaultIsolationLevel());
 	}
 
 	@Override
 	public void begin(IsolationLevel level) throws SailException {
-		lockForIsolation(level == null ? sail.getDefaultIsolationLevel() : level);
 		super.begin(level);
+		beganWith(level == null ? sail.getDefaultIsolationLevel() : level);
 	}
 
-	private void lockForIsolation(IsolationLevel level) {
-		if (level != null && level.isCompatibleWith(IsolationLevels.SNAPSHOT)) lock();
+	private void beganWith(IsolationLevel level) {
+		snapshotVersion = level != null && level.isCompatibleWith(IsolationLevels.SNAPSHOT) ? sail.getCommittedVersion() : -1;
 	}
 
 	private static Statement triple(Statement statement) {
@@ -155,6 +160,9 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 	public void flushUpdates() throws SailException {
 		super.flushUpdates();
 		if (!cleared && touched.isEmpty()) return;
+		if (snapshotVersion >= 0 && snapshotVersion != sail.getCommittedVersion()) {
+			throw new SailConflictException("The inferred statements changed since this transaction with snapshot isolation began");
+		}
 		Stopwatch stopwatch = new Stopwatch();
 		RuleEngine engine = sail.getEngine();
 		engineChanged = true;
@@ -176,12 +184,11 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 				for (Map.Entry<Statement, Boolean> entry : touched.entrySet()) {
 					Statement triple = entry.getKey();
 					boolean known = engine.isExplicit(triple);
-					if (entry.getValue()) {
-						if (!known) addedTriples.add(triple);
-					}
-					else if (known && !getWrappedConnection().hasStatement(triple.getSubject(), triple.getPredicate(), triple.getObject(), false)) {
-						removedTriples.add(triple);
-					}
+					// last change removed it: it may still (or now) be explicit in another context
+					boolean explicit = entry.getValue()
+									   || getWrappedConnection().hasStatement(triple.getSubject(), triple.getPredicate(), triple.getObject(), false);
+					if (explicit && !known) addedTriples.add(triple);
+					else if (!explicit && known) removedTriples.add(triple);
 				}
 				RuleEngine.Update update = engine.update(removedTriples, addedTriples);
 				if (update.complete()) {
@@ -295,6 +302,7 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 			super.commit();
 			boolean changed = engineChanged;
 			engineChanged = false;
+			if (changed) sail.committed();
 			addDeferred();
 			// only for a transaction that changed something: others may commit while another one is writing
 			if (changed && Boolean.getBoolean(VERIFY_PROPERTY) && sail.isEngineValid()) verifyCommitted();
@@ -304,6 +312,7 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 			engineChanged = false;
 			removedInTransaction.clear();
 			deferred.clear();
+			snapshotVersion = -1;
 			unlock();
 		}
 	}
@@ -348,6 +357,7 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 			removedInTransaction.clear();
 			deferred.clear();
 			cleared = false;
+			snapshotVersion = -1;
 			unlock();
 		}
 	}
@@ -358,6 +368,7 @@ public class RuleSetInferencerConnection extends InferencerConnectionWrapper imp
 			super.close();
 		}
 		finally {
+			snapshotVersion = -1;
 			if (locked) {
 				if (engineChanged) sail.setEngineValid(false);
 				touched.clear();

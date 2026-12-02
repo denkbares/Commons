@@ -20,6 +20,7 @@
 package com.denkbares.semanticcore.inference.rules;
 
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
 import org.eclipse.rdf4j.sail.NotifyingSail;
@@ -81,6 +82,17 @@ public class RuleSetInferencer extends NotifyingSailWrapper {
 
 	void setEngineValid(boolean engineValid) {
 		this.engineValid = engineValid;
+	}
+
+	/** counts the committed transactions that changed the inferred statements */
+	private final AtomicLong committedVersion = new AtomicLong();
+
+	long getCommittedVersion() {
+		return committedVersion.get();
+	}
+
+	void committed() {
+		committedVersion.incrementAndGet();
 	}
 
 	private static final AtomicInteger verifications = new AtomicInteger();

@@ -27,6 +27,7 @@ import java.util.Random;
 import java.util.Set;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -257,8 +258,10 @@ public class RuleSetInferencerTest {
 					}
 					connection.add(statement);
 					if (random.nextInt(6) == 0) connection.add(statement);
+					// remove from all contexts, only from the default graph, or only from the context
 					if (random.nextInt(8) == 0) connection.remove(statement);
-					if (random.nextInt(8) == 0) connection.remove(statement);
+					if (random.nextInt(8) == 0) connection.remove(statement, (Resource) null);
+					if (random.nextInt(8) == 0) connection.remove(statement, context);
 					if (random.nextInt(4) == 0) connection.hasStatement(null, null, null, true); // flushes the changes
 				}
 				if (random.nextInt(25) == 0) connection.clear(context);
