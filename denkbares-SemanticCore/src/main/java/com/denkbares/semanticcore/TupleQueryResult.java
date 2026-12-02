@@ -121,15 +121,22 @@ public class TupleQueryResult implements ClosableTupleQueryResult, Iterable<Bind
 		if (cache != null) {
 			throw new UnsupportedOperationException("After calling cacheAndClose(), this method is no longer usable.");
 		}
-		try {
-			closeHandlers.forEach(handler -> handler.accept(this));
-		}
-		catch (RepositoryException e) {
-			throw new QueryEvaluationException("Unable to close connection", e);
-		}
+		if (closed) return;
 		closed = true;
 		assert delegate != null;
-		delegate.close();
+		// close the result before the close handlers close its connection: RDF4J refuses to close a connection with
+		// open iterations, e.g. of a result that was not read to the end
+		try {
+			delegate.close();
+		}
+		finally {
+			try {
+				closeHandlers.forEach(handler -> handler.accept(this));
+			}
+			catch (RepositoryException e) {
+				throw new QueryEvaluationException("Unable to close connection", e);
+			}
+		}
 	}
 
 	@Override
