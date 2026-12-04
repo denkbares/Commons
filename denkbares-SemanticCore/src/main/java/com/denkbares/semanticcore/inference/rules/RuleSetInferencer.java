@@ -67,6 +67,22 @@ public class RuleSetInferencer extends NotifyingSailWrapper {
 		engineValid = false;
 	}
 
+	/**
+	 * Shuts the store down and releases the engine with its copy of all statements. Without this the copy stays in the
+	 * heap as long as anything still refers to this sail, e.g. a repository of a semantic core that was replaced by a
+	 * recompile, while the store itself already freed its statements.
+	 */
+	@Override
+	public void shutDown() throws SailException {
+		try {
+			super.shutDown();
+		}
+		finally {
+			engine = null;
+			engineValid = false;
+		}
+	}
+
 	@Override
 	public RuleSetInferencerConnection getConnection() throws SailException {
 		InferencerConnection connection = (InferencerConnection) super.getConnection();

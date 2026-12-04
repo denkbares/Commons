@@ -10,7 +10,7 @@ Eigene Vorwärtsinferenz für RDF4J-Stores, damit Rulesets wie OWL-Horst ohne Gr
 |---|---|
 | `PieRuleSet` | liest Regeldateien im `.pie`-Format von GraphDB: Prefixe, Axiome, Regeln mit Prämissen, `[Constraint a != b]`, `[Context <iri>]` (Hilfs-Statements), `[Cut]` wird ignoriert |
 | `RuleEngine` | hält alle Statements (explizit, inferiert, Hilfskontexte) in eigenen Int-Indizes (je Kontext Prädikat→Subjekt→Objekte und Prädikat→Objekt→Subjekte) und berechnet die Hülle |
-| `RuleSetInferencer` | Sail-Schicht über dem Store, eine Engine je Repository, Schreibtransaktionen nacheinander |
+| `RuleSetInferencer` | Sail-Schicht über dem Store, eine Engine je Repository, Schreibtransaktionen nacheinander; `shutDown` gibt die Engine frei |
 | `RuleSetInferencerConnection` | sammelt die Änderungen einer Transaktion und schreibt die inferierten Statements in den Store |
 | `RuleSetVerifier` | für Tests: vergleicht jede Aktualisierung mit der vollen Neuberechnung (siehe unten) |
 | `RuleSetInferencerConfig` / `…Factory` | Sail-Konfiguration (`des:RuleSetInferencer`, Regeldatei als Klassenpfad-Ressource) |
@@ -54,12 +54,44 @@ Prädikat, Objekt; nicht für Literale). Die Regeldateien leiten `sameAs` nur ü
   Würde Schritt 1 mehr als die Hälfte aller Statements markieren (mindestens 1000, im Konstruktor einstellbar),
   rechnet die Engine stattdessen alles neu. Lange Listen in den Indizes
   (mehr als 32 Werte) führen eine Positionstabelle, Entfernen ist damit linear in der Zahl der markierten Statements
-  (200 000 Instanzen einer Klasse: Oberklasse entfernen 0,47 s, alles neu laden 1,2 s).
+  (200 000 Instanzen einer Klasse: Oberklasse entfernen 0,47 s, alles neu laden 1,2 s). Im Index nach Objekt braucht
+  die Tabelle nur Schritt 2; sie entsteht dort beim Entfernen und wird danach verworfen.
 - **Werte:** Die Engine führt jeden Wert in kanonischer Form (`RuleEngine.canonical`). RDF4Js `MemIRI` ist unter den
   Werten seiner Factory nur sich selbst gleich; vor dem Fix in `OptimizedMemValueFactory` (denkbares-Commons 73dd63f)
   konnte eine Factory bei parallelem Anlegen zwei Instanzen derselben IRI haben. Das Wörterbuch vergisst Werte nicht
   einzeln; hält es mehr als drei Werte je Statement plus 10 000 (im Konstruktor einstellbar), baut sich die Engine aus
   ihren expliziten Statements neu auf. Am Store ändert das nichts.
+
+## Speicher
+
+Die Engine hält alle Statements des Stores ein zweites Mal, ihre Indizes sind deshalb knapp gehalten:
+
+- Je Kontext und Prädikat ein `Index` Subjekt→Objekte und einer Objekt→Subjekte: offene Adressierung über `int`
+  (`IntIntMap`). Der einzige Wert, den die meisten Schlüssel haben, steht direkt in der Tabelle; erst ab zwei Werten
+  gibt es eine `IntList`.
+- Die expliziten Statements stehen in einem eigenen Index nach Prädikat und Subjekt (`TripleSet`), nicht als Objekte.
+- Warteschlange und Ergebnis von `load` sind `int`-Felder (`IntQueue`, `Triples`); die Statements des Ergebnisses
+  entstehen erst beim Lesen (`StatementList`). Das Wörterbuch wird bei `clear` ersetzt, nicht geleert, damit solche
+  Listen gültig bleiben.
+- Beim Abgleich (`match`) werden die Tabellen ohne Kopie durchlaufen. Das ist sicher, weil dabei nur hinzugefügt wird:
+  Hinzufügen verschiebt keine Einträge, und eine wachsende Tabelle wird durch eine neue ersetzt.
+
+Synthetische Ontologie mit 200 000 Instanzen, OWL-Horst (1,4 Mio. explizite, 11,8 Mio. Statements insgesamt),
+gemessen am 04.12.2026:
+
+| | vorher (Hash-Maps, `Fact`-Objekte) | jetzt |
+|---|---|---|
+| Engine nach `load` | 1 087 MB (97 B/Statement) | 454 MB (40 B/Statement) |
+| nach einem Update (2 000 entfernt, 2 000 neu) | 1 741 MB (Positionstabellen bleiben) | 457 MB |
+| grobe Spitze während `load` | +3,3 GB | +1,7 GB |
+| `load` / Update | 56 s / 3,4 s | 31 s / 1,0 s |
+
+In KnowWE (6 Ontologien mit je 20 000 importierten Instanzen, Turtle-Edits mit Entfernen und Neuableiten, CI, abwechselnd
+gemessen): lebender Heap 2,33 → 1,88 GB, über 10 Full-Recompiles ohne Anstieg; Full-Recompile 12,0 → 10,8 s,
+Edit-Compile 235 → 200 ms (Mediane).
+
+Wird ein Core ersetzt (Neu-Compile), gibt `RuleSetInferencer.shutDown` die Engine frei, auch wenn noch jemand das
+alte Repository hält.
 
 ## Connection und Transaktionen
 

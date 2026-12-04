@@ -19,7 +19,7 @@
 
 package com.denkbares.semanticcore.inference.rules;
 
-import java.util.ArrayDeque;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -28,7 +28,10 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.RandomAccess;
 import java.util.Set;
+import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
@@ -64,6 +67,10 @@ import com.denkbares.semanticcore.inference.rules.PieRuleSet.Term;
  * The engine keeps its own copy of each value (see {@link #canonical(Value)}): values that are equal in RDF are not
  * always equal in RDF4J, e.g. RDF4J's <tt>MemIRI</tt> is only equal to itself among the values of its factory, and a
  * factory may hold two instances of the same IRI.
+ * <p>
+ * The engine holds all statements of a store a second time, so its indexes are kept small: ids instead of values,
+ * open addressing tables of ints instead of boxed hash maps, and the one value most keys have is kept in the table
+ * itself (see {@link Index}).
  *
  * @author Albrecht Striffler (denkbares GmbH) + Claude
  * @created 01.12.2026
@@ -81,11 +88,12 @@ public final class RuleEngine {
 	private final int compactMinimum;
 	private final ValueFactory valueFactory = SimpleValueFactory.getInstance();
 
-	private final Map<Value, Integer> ids = new HashMap<>();
-	private final List<Value> values = new ArrayList<>();
+	/** replaced (not cleared) when the engine forgets all statements, see {@link StatementList} */
+	private Map<Value, Integer> ids = new HashMap<>();
+	private List<Value> values = new ArrayList<>();
 	private final Map<Integer, Graph> graphs = new HashMap<>();
 	/** the visible statements given as explicit statements */
-	private final Set<Fact> explicit = new HashSet<>();
+	private final TripleSet explicit = new TripleSet();
 	/** the axioms of the rule set, they hold regardless of the explicit statements */
 	private final Set<Fact> axiomFacts = new HashSet<>();
 
@@ -110,12 +118,12 @@ public final class RuleEngine {
 	}
 
 	private Mode mode = Mode.DERIVE;
-	private final ArrayDeque<int[]> queue = new ArrayDeque<>();
+	private final IntQueue queue = new IntQueue();
 	/** collects the new visible statements while deriving */
-	private List<Fact> output;
+	private Triples output;
 	/** while deleting: the statements that may have lost their derivation, and the ones still to be followed */
 	private Set<Fact> overdeleted;
-	private ArrayDeque<int[]> deleteQueue;
+	private IntQueue deleteQueue;
 	private int overdeleteLimit;
 	private boolean aborted;
 	/** while checking: whether a derivation was found */
@@ -161,8 +169,9 @@ public final class RuleEngine {
 	 * Forgets all statements.
 	 */
 	public synchronized void clear() {
-		ids.clear();
-		values.clear();
+		// new instances: statement lists returned before keep reading the values they were created with
+		ids = new HashMap<>();
+		values = new ArrayList<>();
 		values.add(null); // id 0 means "unbound"
 		graphs.clear();
 		graphs.put(VISIBLE, new Graph());
@@ -177,7 +186,7 @@ public final class RuleEngine {
 	 */
 	public synchronized List<Statement> load(Iterable<? extends Statement> explicitStatements) {
 		clear();
-		List<Fact> inferred = new ArrayList<>();
+		Triples inferred = new Triples();
 		this.output = inferred;
 		try {
 			for (Statement statement : explicitStatements) {
@@ -192,7 +201,7 @@ public final class RuleEngine {
 			this.output = null;
 			queue.clear();
 		}
-		return toStatements(inferred);
+		return statements(inferred);
 	}
 
 	/**
@@ -206,20 +215,23 @@ public final class RuleEngine {
 		List<Fact> unmarked = new ArrayList<>();
 		for (Statement statement : removedStatements) {
 			Fact fact = find(statement);
-			if (fact != null && explicit.remove(fact)) unmarked.add(fact);
+			if (fact != null && explicit.remove(fact.s, fact.p, fact.o)) unmarked.add(fact);
 		}
 		Set<Fact> deleted = overdelete(unmarked.stream().filter(fact -> !axiomFacts.contains(fact)).toList());
 		if (deleted == null) {
 			// too much would be deleted, inferring everything anew is cheaper
-			List<Statement> remaining = toStatements(explicit);
-			remaining.addAll(addedStatements);
-			return new Update(load(remaining), List.of(), true, -1, -1);
+			List<Statement> remaining = explicitStatements();
+			return new Update(load(() -> Stream.concat(remaining.stream(), addedStatements.stream()).iterator()),
+					List.of(), true, -1, -1);
 		}
 		for (Fact fact : deleted) {
 			graphs.get(fact.graph).remove(fact.s, fact.p, fact.o);
 		}
+		for (Graph graph : graphs.values()) {
+			graph.dropRemovalPositions();
+		}
 
-		List<Fact> derived = new ArrayList<>();
+		Triples derived = new Triples();
 		int rederived;
 		this.output = derived;
 		try {
@@ -256,8 +268,8 @@ public final class RuleEngine {
 		}
 		for (Fact fact : seeds) {
 			if (graph(fact.graph).add(fact.s, fact.p, fact.o)) {
-				queue.add(fact.toArray());
-				if (fact.graph == VISIBLE) output.add(fact);
+				queue.add(fact.graph, fact.s, fact.p, fact.o);
+				if (fact.graph == VISIBLE) output.add(fact.s, fact.p, fact.o);
 			}
 		}
 		run();
@@ -272,13 +284,16 @@ public final class RuleEngine {
 	 * The inferred statements to add to the store: the new ones (the deleted ones derived again are still in the
 	 * store), and the removed explicit ones that still hold, derived again or axioms.
 	 */
-	private List<Statement> addedInferred(List<Fact> unmarked, Set<Fact> deleted, List<Fact> derived) {
+	private List<Statement> addedInferred(List<Fact> unmarked, Set<Fact> deleted, Triples derived) {
 		List<Statement> added = new ArrayList<>();
-		for (Fact fact : derived) {
+		for (int i = 0; i < derived.size; i++) {
+			Fact fact = derived.get(i);
 			if (!deleted.contains(fact)) added.add(statement(fact));
 		}
 		for (Fact fact : unmarked) {
-			if (!explicit.contains(fact) && graph(VISIBLE).contains(fact.s, fact.p, fact.o)) added.add(statement(fact));
+			if (!explicit.contains(fact.s, fact.p, fact.o) && graph(VISIBLE).contains(fact.s, fact.p, fact.o)) {
+				added.add(statement(fact));
+			}
 		}
 		return added;
 	}
@@ -303,7 +318,7 @@ public final class RuleEngine {
 		long total = 0;
 		for (Graph graph : graphs.values()) total += graph.size;
 		if (values.size() > 3 * total + compactMinimum) {
-			load(toStatements(explicit));
+			load(explicitStatements());
 		}
 	}
 
@@ -312,7 +327,7 @@ public final class RuleEngine {
 	 */
 	public synchronized boolean isExplicit(Statement statement) {
 		Fact fact = find(statement);
-		return fact != null && explicit.contains(fact);
+		return fact != null && explicit.contains(fact.s, fact.p, fact.o);
 	}
 
 	/**
@@ -441,8 +456,8 @@ public final class RuleEngine {
 
 	private void addExplicit(Statement statement) {
 		int s = id(statement.getSubject()), p = id(statement.getPredicate()), o = id(statement.getObject());
-		explicit.add(new Fact(VISIBLE, s, p, o));
-		if (graph(VISIBLE).add(s, p, o)) queue.add(new int[] { VISIBLE, s, p, o });
+		explicit.add(s, p, o);
+		if (graph(VISIBLE).add(s, p, o)) queue.add(VISIBLE, s, p, o);
 	}
 
 	private Graph graph(int graph) {
@@ -450,12 +465,13 @@ public final class RuleEngine {
 	}
 
 	private boolean isProtected(Fact fact) {
-		return fact.graph == VISIBLE && (explicit.contains(fact) || axiomFacts.contains(fact));
+		return fact.graph == VISIBLE && (explicit.contains(fact.s, fact.p, fact.o) || axiomFacts.contains(fact));
 	}
 
 	private void run() {
-		while (!queue.isEmpty()) {
-			dispatch(queue.poll());
+		int[] triple = new int[4];
+		while (queue.poll(triple)) {
+			dispatch(triple);
 		}
 	}
 
@@ -481,9 +497,11 @@ public final class RuleEngine {
 	@Nullable
 	private Set<Fact> overdelete(List<Fact> removed) {
 		Set<Fact> deleted = new LinkedHashSet<>();
-		ArrayDeque<int[]> pending = new ArrayDeque<>();
+		IntQueue pending = new IntQueue();
 		for (Fact fact : removed) {
-			if (graph(fact.graph).contains(fact.s, fact.p, fact.o) && deleted.add(fact)) pending.add(fact.toArray());
+			if (graph(fact.graph).contains(fact.s, fact.p, fact.o) && deleted.add(fact)) {
+				pending.add(fact.graph, fact.s, fact.p, fact.o);
+			}
 		}
 		if (pending.isEmpty()) return deleted;
 		int total = 0;
@@ -494,8 +512,9 @@ public final class RuleEngine {
 		aborted = false;
 		mode = Mode.OVERDELETE;
 		try {
-			while (!pending.isEmpty() && !aborted) {
-				dispatch(pending.poll());
+			int[] triple = new int[4];
+			while (!aborted && pending.poll(triple)) {
+				dispatch(triple);
 			}
 			return aborted ? null : deleted;
 		}
@@ -512,7 +531,7 @@ public final class RuleEngine {
 		if (statements == null || !statements.contains(s, p, o)) return;
 		Fact fact = new Fact(graph, s, p, o);
 		if (isProtected(fact) || !overdeleted.add(fact)) return;
-		deleteQueue.add(fact.toArray());
+		deleteQueue.add(graph, s, p, o);
 		if (overdeleted.size() > overdeleteLimit) aborted = true;
 	}
 
@@ -633,7 +652,7 @@ public final class RuleEngine {
 			match(rule, binding, used, matched, premise, graph, p, s, o);
 		}
 		else {
-			for (Integer predicate : new ArrayList<>(graph.pso.keySet())) {
+			for (Integer predicate : new ArrayList<>(graph.predicates())) {
 				if (stopped()) break;
 				match(rule, binding, used, matched, premise, graph, predicate, s, o);
 			}
@@ -643,30 +662,58 @@ public final class RuleEngine {
 
 	private void match(CompiledRule rule, int[] binding, boolean[] used, int matched, int[] premise, Graph graph,
 					   int p, int s, int o) {
+		// while matching, statements are only added: a list only grows, and a table that grows is replaced by a new one
+		// (the one read here stays as it is); statements added while iterating need not be visited, they are queued
 		if (s != 0) {
-			IntList objects = graph.objects(p, s);
-			if (objects == null) return;
-			for (int i = 0; i < objects.size && !stopped(); i++) {
-				int object = objects.data[i];
-				if (o == 0 || o == object) step(rule, binding, used, matched, premise, s, p, object);
+			Index bySubject = graph.pso.get(p);
+			if (bySubject == null) return;
+			if (o != 0) {
+				if (bySubject.contains(s, o)) step(rule, binding, used, matched, premise, s, p, o);
+				return;
+			}
+			int entry = bySubject.lookup(s);
+			if (entry > 0) {
+				step(rule, binding, used, matched, premise, s, p, entry);
+			}
+			else if (entry < 0) {
+				IntList objects = bySubject.list(entry);
+				for (int i = 0; i < objects.size && !stopped(); i++) {
+					step(rule, binding, used, matched, premise, s, p, objects.data[i]);
+				}
 			}
 		}
 		else if (o != 0) {
-			IntList subjects = graph.subjects(p, o);
-			if (subjects == null) return;
-			for (int i = 0; i < subjects.size && !stopped(); i++) {
-				step(rule, binding, used, matched, premise, subjects.data[i], p, o);
+			Index byObject = graph.pos.get(p);
+			if (byObject == null) return;
+			int entry = byObject.lookup(o);
+			if (entry > 0) {
+				step(rule, binding, used, matched, premise, entry, p, o);
+			}
+			else if (entry < 0) {
+				IntList subjects = byObject.list(entry);
+				for (int i = 0; i < subjects.size && !stopped(); i++) {
+					step(rule, binding, used, matched, premise, subjects.data[i], p, o);
+				}
 			}
 		}
 		else {
-			Map<Integer, IntList> bySubject = graph.pso.get(p);
+			Index bySubject = graph.pso.get(p);
 			if (bySubject == null) return;
-			// copy, the rules may add statements of this predicate while we iterate
-			for (Map.Entry<Integer, IntList> entry : new ArrayList<>(bySubject.entrySet())) {
-				IntList objects = entry.getValue();
-				int size = objects.size;
-				for (int i = 0; i < size && !stopped(); i++) {
-					step(rule, binding, used, matched, premise, entry.getKey(), p, objects.data[i]);
+			int[] keys = bySubject.entries.keys;
+			int[] entries = bySubject.entries.values;
+			for (int slot = 0; slot < keys.length && !stopped(); slot++) {
+				int subject = keys[slot];
+				if (subject == 0) continue;
+				int entry = entries[slot];
+				if (entry > 0) {
+					step(rule, binding, used, matched, premise, subject, p, entry);
+				}
+				else {
+					IntList objects = bySubject.list(entry);
+					int size = objects.size;
+					for (int i = 0; i < size && !stopped(); i++) {
+						step(rule, binding, used, matched, premise, subject, p, objects.data[i]);
+					}
 				}
 			}
 		}
@@ -687,12 +734,12 @@ public final class RuleEngine {
 		int s = value(premise[0], binding), p = value(premise[1], binding), o = value(premise[2], binding);
 		if (p == 0) return Long.MAX_VALUE - 1;
 		if (s != 0) {
-			IntList objects = graph.objects(p, s);
-			return objects == null ? 0 : objects.size;
+			Index bySubject = graph.pso.get(p);
+			return bySubject == null ? 0 : bySubject.count(s);
 		}
 		if (o != 0) {
-			IntList subjects = graph.subjects(p, o);
-			return subjects == null ? 0 : subjects.size;
+			Index byObject = graph.pos.get(p);
+			return byObject == null ? 0 : byObject.count(o);
 		}
 		return graph.count(p);
 	}
@@ -703,9 +750,9 @@ public final class RuleEngine {
 			if (!(values.get(s) instanceof Resource) || !(values.get(p) instanceof IRI)) return;
 		}
 		if (!graph(graph).add(s, p, o)) return;
-		queue.add(new int[] { graph, s, p, o });
+		queue.add(graph, s, p, o);
 		if (graph == VISIBLE && output != null) {
-			output.add(new Fact(VISIBLE, s, p, o));
+			output.add(s, p, o);
 		}
 	}
 
@@ -713,11 +760,23 @@ public final class RuleEngine {
 		return valueFactory.createStatement((Resource) values.get(fact.s), (IRI) values.get(fact.p), values.get(fact.o));
 	}
 
+	/**
+	 * The statements of the given triples, created when they are read, see {@link StatementList}.
+	 */
 	@NotNull
-	private List<Statement> toStatements(Collection<Fact> facts) {
-		List<Statement> statements = new ArrayList<>(facts.size());
-		for (Fact fact : facts) statements.add(statement(fact));
-		return statements;
+	private List<Statement> statements(Triples triples) {
+		return new StatementList(triples, values, valueFactory);
+	}
+
+	/**
+	 * The explicit statements, created when they are read; the list stays valid when the engine forgets all
+	 * statements.
+	 */
+	@NotNull
+	private List<Statement> explicitStatements() {
+		Triples triples = new Triples();
+		explicit.forEach(triples::add);
+		return statements(triples);
 	}
 
 	private static int value(int term, int[] binding) {
@@ -738,9 +797,6 @@ public final class RuleEngine {
 	 * A statement as ids, in the given graph (0 for the visible statements, else the id of the rule context).
 	 */
 	private record Fact(int graph, int s, int p, int o) {
-		private int[] toArray() {
-			return new int[] { graph, s, p, o };
-		}
 	}
 
 	/**
@@ -791,67 +847,326 @@ public final class RuleEngine {
 		void accept(int s, int p, int o);
 	}
 
-	/**
-	 * The statements of one context, indexed by predicate and subject and by predicate and object.
-	 */
-	private static final class Graph {
-		private final Map<Integer, Map<Integer, IntList>> pso = new HashMap<>();
-		private final Map<Integer, Map<Integer, IntList>> pos = new HashMap<>();
-		private final Map<Integer, int[]> counts = new HashMap<>();
-		private int size = 0;
+	private interface PairConsumer {
+		void accept(int key, int value);
+	}
 
-		private boolean add(int s, int p, int o) {
-			IntList objects = pso.computeIfAbsent(p, k -> new HashMap<>()).computeIfAbsent(s, k -> new IntList());
-			if (objects.contains(o)) return false;
-			objects.add(o);
-			pos.computeIfAbsent(p, k -> new HashMap<>()).computeIfAbsent(o, k -> new IntList()).append(s);
-			counts.computeIfAbsent(p, k -> new int[1])[0]++;
+	/**
+	 * Statements of one context, indexed by predicate and subject.
+	 */
+	private static class TripleSet {
+		protected final Map<Integer, Index> pso = new HashMap<>();
+		protected int size = 0;
+
+		protected boolean add(int s, int p, int o) {
+			if (!pso.computeIfAbsent(p, k -> new Index()).add(s, o, true)) return false;
 			size++;
 			return true;
 		}
 
-		private boolean remove(int s, int p, int o) {
-			Map<Integer, IntList> bySubject = pso.get(p);
-			if (bySubject == null) return false;
-			IntList objects = bySubject.get(s);
-			if (objects == null || !objects.remove(o)) return false;
-			if (objects.size == 0) bySubject.remove(s);
+		protected boolean remove(int s, int p, int o) {
+			Index bySubject = pso.get(p);
+			if (bySubject == null || !bySubject.remove(s, o)) return false;
 			if (bySubject.isEmpty()) pso.remove(p);
-			Map<Integer, IntList> byObject = pos.get(p);
-			IntList subjects = byObject.get(o);
-			subjects.remove(s);
-			if (subjects.size == 0) byObject.remove(o);
-			if (byObject.isEmpty()) pos.remove(p);
-			int[] count = counts.get(p);
-			if (--count[0] == 0) counts.remove(p);
 			size--;
 			return true;
 		}
 
-		private boolean contains(int s, int p, int o) {
-			IntList objects = objects(p, s);
-			return objects != null && objects.contains(o);
+		protected boolean contains(int s, int p, int o) {
+			Index bySubject = pso.get(p);
+			return bySubject != null && bySubject.contains(s, o);
 		}
 
-		private IntList objects(int p, int s) {
-			Map<Integer, IntList> bySubject = pso.get(p);
-			return bySubject == null ? null : bySubject.get(s);
+		protected void forEach(TripleConsumer consumer) {
+			pso.forEach((p, bySubject) -> bySubject.forEach((s, o) -> consumer.accept(s, p, o)));
 		}
 
-		private IntList subjects(int p, int o) {
-			Map<Integer, IntList> byObject = pos.get(p);
-			return byObject == null ? null : byObject.get(o);
+		protected void clear() {
+			pso.clear();
+			size = 0;
+		}
+	}
+
+	/**
+	 * The statements of one context, indexed by predicate and subject and by predicate and object.
+	 */
+	private static final class Graph extends TripleSet {
+		private final Map<Integer, Index> pos = new HashMap<>();
+		/** lists of the index by object that got a map of positions for removing, see {@link #dropRemovalPositions()} */
+		private List<IntList> removalPositions = new ArrayList<>();
+
+		@Override
+		protected boolean add(int s, int p, int o) {
+			if (!super.add(s, p, o)) return false;
+			// no check needed, the index by subject knows the statement is new
+			pos.computeIfAbsent(p, k -> new Index(removalPositions)).add(o, s, false);
+			return true;
+		}
+
+		@Override
+		protected boolean remove(int s, int p, int o) {
+			if (!super.remove(s, p, o)) return false;
+			Index byObject = pos.get(p);
+			byObject.remove(o, s);
+			if (byObject.isEmpty()) pos.remove(p);
+			return true;
+		}
+
+		@Override
+		protected void clear() {
+			super.clear();
+			pos.clear();
+		}
+
+		/**
+		 * The lists of the index by object are never asked for a value, a map of their positions is only needed while
+		 * removing statements; it would take several times the memory of the list itself.
+		 */
+		private void dropRemovalPositions() {
+			if (removalPositions.isEmpty()) return;
+			for (IntList list : removalPositions) list.positions = null;
+			removalPositions = new ArrayList<>();
+			for (Index index : pos.values()) index.removalPositions = removalPositions;
 		}
 
 		private long count(int p) {
-			int[] count = counts.get(p);
-			return count == null ? 0 : count[0];
+			Index bySubject = pso.get(p);
+			return bySubject == null ? 0 : bySubject.valueCount;
 		}
 
-		private void forEach(TripleConsumer consumer) {
-			pso.forEach((p, bySubject) -> bySubject.forEach((s, objects) -> {
-				for (int i = 0; i < objects.size; i++) consumer.accept(s, p, objects.data[i]);
-			}));
+		private Set<Integer> predicates() {
+			return pso.keySet();
+		}
+	}
+
+	/**
+	 * The values of keys, e.g. the objects of the subjects of one predicate. Ids are positive, so the entry of a key in
+	 * the table tells its values: the value itself, if the key has only one (most keys), or -(index + 1) of the list of
+	 * its values. A key without values has no entry (0).
+	 */
+	private static final class Index {
+		private final IntIntMap entries = new IntIntMap(4);
+		/** if not null, lists that get a map of their positions for removing are collected here */
+		private List<IntList> removalPositions;
+		private IntList[] lists = null;
+		private int listsUsed = 0;
+		/** indexes of free places in lists, used before lists grows */
+		private int[] free = null;
+		private int freeCount = 0;
+		private long valueCount = 0;
+
+		private Index() {
+			this(null);
+		}
+
+		private Index(List<IntList> removalPositions) {
+			this.removalPositions = removalPositions;
+		}
+
+		/** the entry of the given key: 0 if it has no values, the value if it has only one, else the list */
+		private int lookup(int key) {
+			return entries.get(key);
+		}
+
+		private IntList list(int entry) {
+			return lists[-entry - 1];
+		}
+
+		private int count(int key) {
+			int entry = lookup(key);
+			return entry > 0 ? 1 : entry < 0 ? list(entry).size : 0;
+		}
+
+		private boolean contains(int key, int value) {
+			int entry = lookup(key);
+			return entry > 0 ? entry == value : entry < 0 && list(entry).contains(value);
+		}
+
+		private boolean isEmpty() {
+			return entries.size == 0;
+		}
+
+		/**
+		 * Adds the value to the key, if it is not there yet. Without check the value must be new: lists that are never
+		 * asked for a value need no map of positions then (see {@link IntList}).
+		 */
+		private boolean add(int key, int value, boolean check) {
+			int slot = entries.find(key);
+			if (slot < 0) {
+				entries.put(key, value);
+			}
+			else {
+				int entry = entries.values[slot];
+				if (entry > 0) {
+					if (entry == value) return false;
+					// the table does not change here, the slot stays valid
+					entries.values[slot] = -(addList(new IntList(entry, value)) + 1);
+				}
+				else {
+					IntList list = list(entry);
+					if (check) {
+						if (list.contains(value)) return false;
+						list.add(value);
+					}
+					else {
+						list.append(value);
+					}
+				}
+			}
+			valueCount++;
+			return true;
+		}
+
+		private boolean remove(int key, int value) {
+			int slot = entries.find(key);
+			if (slot < 0) return false;
+			int entry = entries.values[slot];
+			if (entry > 0) {
+				if (entry != value) return false;
+				entries.removeAt(slot);
+			}
+			else {
+				IntList list = list(entry);
+				boolean indexed = list.positions != null;
+				if (!list.remove(value)) return false;
+				if (!indexed && list.positions != null && removalPositions != null) removalPositions.add(list);
+				if (list.size == 1) {
+					entries.values[slot] = list.data[0];
+					removeList(-entry - 1);
+				}
+			}
+			valueCount--;
+			return true;
+		}
+
+		private void forEach(PairConsumer consumer) {
+			int[] keys = entries.keys;
+			int[] values = entries.values;
+			for (int slot = 0; slot < keys.length; slot++) {
+				int key = keys[slot];
+				if (key == 0) continue;
+				int entry = values[slot];
+				if (entry > 0) {
+					consumer.accept(key, entry);
+				}
+				else {
+					IntList list = list(entry);
+					for (int i = 0; i < list.size; i++) consumer.accept(key, list.data[i]);
+				}
+			}
+		}
+
+		private int addList(IntList list) {
+			int index;
+			if (freeCount > 0) {
+				index = free[--freeCount];
+			}
+			else {
+				if (lists == null) {
+					lists = new IntList[4];
+				}
+				else if (listsUsed == lists.length) {
+					lists = Arrays.copyOf(lists, lists.length + (lists.length >> 1));
+				}
+				index = listsUsed++;
+			}
+			lists[index] = list;
+			return index;
+		}
+
+		private void removeList(int index) {
+			lists[index] = null;
+			if (free == null) {
+				free = new int[4];
+			}
+			else if (freeCount == free.length) {
+				free = Arrays.copyOf(free, free.length * 2);
+			}
+			free[freeCount++] = index;
+		}
+	}
+
+	/**
+	 * A map of positive int keys to int values, with open addressing and linear probing; the value 0 means "none".
+	 * Adding never moves entries, and a table that grows is replaced by a new one, so iterating the arrays of the
+	 * table while adding is safe. Removing moves entries (backward shift).
+	 */
+	private static final class IntIntMap {
+		private int[] keys;
+		private int[] values;
+		private int size = 0;
+
+		private IntIntMap(int expected) {
+			int capacity = 4;
+			while (capacity * 3L / 4 < expected) capacity <<= 1;
+			keys = new int[capacity];
+			values = new int[capacity];
+		}
+
+		private static int hash(int key) {
+			int hash = key * 0x9E3779B9;
+			return hash ^ (hash >>> 16);
+		}
+
+		/** the slot of the given key, or -1 */
+		private int find(int key) {
+			int mask = keys.length - 1;
+			for (int slot = hash(key) & mask; ; slot = (slot + 1) & mask) {
+				int current = keys[slot];
+				if (current == key) return slot;
+				if (current == 0) return -1;
+			}
+		}
+
+		private int get(int key) {
+			int slot = find(key);
+			return slot < 0 ? 0 : values[slot];
+		}
+
+		private void put(int key, int value) {
+			int mask = keys.length - 1;
+			int slot = hash(key) & mask;
+			for (int current; (current = keys[slot]) != 0; slot = (slot + 1) & mask) {
+				if (current == key) {
+					values[slot] = value;
+					return;
+				}
+			}
+			keys[slot] = key;
+			values[slot] = value;
+			if (++size > (keys.length >> 2) * 3) resize(keys.length << 1);
+		}
+
+		private void removeAt(int slot) {
+			int mask = keys.length - 1;
+			int gap = slot;
+			for (int next = (slot + 1) & mask; keys[next] != 0; next = (next + 1) & mask) {
+				// move the entry into the gap, if the gap is on its way from its own slot to where it is now
+				int home = hash(keys[next]) & mask;
+				if (((next - home) & mask) >= ((next - gap) & mask)) {
+					keys[gap] = keys[next];
+					values[gap] = values[next];
+					gap = next;
+				}
+			}
+			keys[gap] = 0;
+			values[gap] = 0;
+			size--;
+		}
+
+		private void resize(int capacity) {
+			int[] oldKeys = keys, oldValues = values;
+			keys = new int[capacity];
+			values = new int[capacity];
+			int mask = capacity - 1;
+			for (int i = 0; i < oldKeys.length; i++) {
+				int key = oldKeys[i];
+				if (key == 0) continue;
+				int slot = hash(key) & mask;
+				while (keys[slot] != 0) slot = (slot + 1) & mask;
+				keys[slot] = key;
+				values[slot] = oldValues[i];
+			}
 		}
 	}
 
@@ -864,12 +1179,18 @@ public final class RuleEngine {
 	private static final class IntList {
 		private static final int INDEX_THRESHOLD = 32;
 
-		private int[] data = new int[2];
-		private int size = 0;
-		private Map<Integer, Integer> positions = null;
+		private int[] data;
+		private int size;
+		/** value -> position + 1 */
+		private IntIntMap positions = null;
+
+		private IntList(int first, int second) {
+			data = new int[] { first, second };
+			size = 2;
+		}
 
 		private boolean contains(int value) {
-			if (positions != null) return positions.containsKey(value);
+			if (positions != null) return positions.find(value) >= 0;
 			for (int i = 0; i < size; i++) {
 				if (data[i] == value) return true;
 			}
@@ -878,9 +1199,9 @@ public final class RuleEngine {
 
 		/** adds without creating the map of positions, for lists that are never asked for a value */
 		private void append(int value) {
-			if (size == data.length) data = Arrays.copyOf(data, size * 2);
+			if (size == data.length) data = Arrays.copyOf(data, size + Math.max(2, size >> 1));
 			data[size++] = value;
-			if (positions != null) positions.put(value, size - 1);
+			if (positions != null) positions.put(value, size);
 		}
 
 		private void add(int value) {
@@ -892,8 +1213,11 @@ public final class RuleEngine {
 			if (positions == null && size > INDEX_THRESHOLD) index();
 			int index = -1;
 			if (positions != null) {
-				Integer position = positions.remove(value);
-				if (position != null) index = position;
+				int slot = positions.find(value);
+				if (slot >= 0) {
+					index = positions.values[slot] - 1;
+					positions.removeAt(slot);
+				}
 			}
 			else {
 				for (int i = 0; i < size; i++) {
@@ -907,14 +1231,122 @@ public final class RuleEngine {
 			int last = data[--size];
 			if (index != size) {
 				data[index] = last;
-				if (positions != null) positions.put(last, index);
+				if (positions != null) positions.put(last, index + 1);
 			}
 			return true;
 		}
 
 		private void index() {
-			positions = new HashMap<>(size * 2);
-			for (int i = 0; i < size; i++) positions.put(data[i], i);
+			positions = new IntIntMap(size);
+			for (int i = 0; i < size; i++) positions.put(data[i], i + 1);
+		}
+	}
+
+	/**
+	 * Statements of the visible context as ids, three ints each.
+	 */
+	private static final class Triples {
+		private int[] data = new int[48];
+		private int size = 0;
+
+		private void add(int s, int p, int o) {
+			int offset = size * 3;
+			if (offset + 3 > data.length) {
+				long grown = Math.max(offset + 3L, data.length + ((long) data.length >> 1));
+				if (grown > Integer.MAX_VALUE - 8) throw new OutOfMemoryError("Too many statements: " + size);
+				data = Arrays.copyOf(data, (int) grown);
+			}
+			data[offset] = s;
+			data[offset + 1] = p;
+			data[offset + 2] = o;
+			size++;
+		}
+
+		private Fact get(int index) {
+			int offset = index * 3;
+			return new Fact(VISIBLE, data[offset], data[offset + 1], data[offset + 2]);
+		}
+	}
+
+	/**
+	 * Statements created when they are read, from triples of ids and the values of the ids. The list keeps the values
+	 * it was created with, the engine replaces them when it forgets all statements (see {@link #clear()}), so the list
+	 * stays valid after that.
+	 */
+	private static final class StatementList extends AbstractList<Statement> implements RandomAccess {
+		private final Triples triples;
+		private final List<Value> values;
+		private final ValueFactory valueFactory;
+
+		private StatementList(Triples triples, List<Value> values, ValueFactory valueFactory) {
+			this.triples = triples;
+			this.values = values;
+			this.valueFactory = valueFactory;
+		}
+
+		@Override
+		public Statement get(int index) {
+			Objects.checkIndex(index, triples.size);
+			int offset = index * 3;
+			int[] data = triples.data;
+			return valueFactory.createStatement((Resource) values.get(data[offset]), (IRI) values.get(data[offset + 1]),
+					values.get(data[offset + 2]));
+		}
+
+		@Override
+		public int size() {
+			return triples.size;
+		}
+	}
+
+	/**
+	 * A queue of statements as ids, four ints each (context, subject, predicate, object), in a ring buffer.
+	 */
+	private static final class IntQueue {
+		private static final int INITIAL = 64;
+
+		/** the length is a power of two, head and tail are multiples of four, so an entry never wraps */
+		private int[] data = new int[INITIAL];
+		private int head = 0;
+		private int tail = 0;
+		private int size = 0;
+
+		private void add(int graph, int s, int p, int o) {
+			if (size == data.length) grow();
+			data[tail] = graph;
+			data[tail + 1] = s;
+			data[tail + 2] = p;
+			data[tail + 3] = o;
+			tail = (tail + 4) & (data.length - 1);
+			size += 4;
+		}
+
+		/** takes the first entry into the given array, returns false if the queue is empty */
+		private boolean poll(int[] into) {
+			if (size == 0) return false;
+			System.arraycopy(data, head, into, 0, 4);
+			head = (head + 4) & (data.length - 1);
+			size -= 4;
+			return true;
+		}
+
+		private boolean isEmpty() {
+			return size == 0;
+		}
+
+		private void clear() {
+			head = tail = size = 0;
+			if (data.length > INITIAL) data = new int[INITIAL];
+		}
+
+		private void grow() {
+			int[] grown = new int[data.length << 1];
+			int first = Math.min(size, data.length - head);
+			System.arraycopy(data, head, grown, 0, first);
+			System.arraycopy(data, 0, grown, first, size - first);
+			data = grown;
+			head = 0;
+			tail = size;
 		}
 	}
 }
