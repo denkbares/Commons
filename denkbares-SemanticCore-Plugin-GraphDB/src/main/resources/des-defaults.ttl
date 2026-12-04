@@ -24,7 +24,7 @@
                       <http://www.ontotext.com/config/graphdb#enable-literal-index> "true";
                       <http://www.ontotext.com/config/graphdb#enablePredicateList> "true";
                       <http://www.ontotext.com/config/graphdb#entity-id-size> "32";
-                      <http://www.ontotext.com/config/graphdb#entity-index-size> "15000000";
+                      <http://www.ontotext.com/config/graphdb#entity-index-size> "1000000";
                       <http://www.ontotext.com/config/graphdb#fts-indexes> ("default" "iri");
                       <http://www.ontotext.com/config/graphdb#fts-iris-index> "none";
                       <http://www.ontotext.com/config/graphdb#fts-string-literals-index> "default";
