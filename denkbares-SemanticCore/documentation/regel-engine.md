@@ -19,6 +19,12 @@ Regeldateien: `src/main/resources/com/denkbares/semanticcore/inference/rules/`, 
 `builtin_Rules-horst-optimized-with-property-chains.pie` übernommen (mit und ohne die Chain-Regeln), dazu Regel `rdf1`
 (jedes Prädikat ist `rdf:Property`), die GraphDB intern anwendet.
 
+**Nicht nachgebildet: `owl:sameAs`.** GraphDB wendet `sameAs` intern an (`disable-sameAs=false`): symmetrisch,
+transitiv, reflexiv für die beteiligten Knoten, und jede Aussage gilt auch für die gleichgesetzten Knoten (Subjekt,
+Prädikat, Objekt; nicht für Literale). Die Regeldateien leiten `sameAs` nur über `owl:FunctionalProperty` und
+`owl:InverseFunctionalProperty` ab und wenden es nicht an. Bisher hat kein Wiki `sameAs`; Einzelheiten und Kosten in
+`KnowWE-SSP/KnowWE-Plugin-CBX/documentation/ruleset-vergleich.md`.
+
 ## Ablauf
 
 - **Laden** (`load`): alle expliziten Statements und die Axiome, dann semi-naiv: Jedes neue Statement wird gegen jede
