@@ -70,6 +70,8 @@ Die Engine hält alle Statements des Stores ein zweites Mal, ihre Indizes sind d
   (`IntIntMap`). Der einzige Wert, den die meisten Schlüssel haben, steht direkt in der Tabelle; erst ab zwei Werten
   gibt es eine `IntList`.
 - Die expliziten Statements stehen in einem eigenen Index nach Prädikat und Subjekt (`TripleSet`), nicht als Objekte.
+- Das Wörterbuch (`Dictionary`) hält die Werte in einem Feld nach Id und die Ids in einer Tabelle mit offener
+  Adressierung, ohne Eintragsobjekt und `Integer` je Wert: ≈ 12 statt ≈ 60 Byte je Wert.
 - Warteschlange und Ergebnis von `load` sind `int`-Felder (`IntQueue`, `Triples`); die Statements des Ergebnisses
   entstehen erst beim Lesen (`StatementList`). Das Wörterbuch wird bei `clear` ersetzt, nicht geleert, damit solche
   Listen gültig bleiben.

@@ -89,8 +89,7 @@ public final class RuleEngine {
 	private final ValueFactory valueFactory = SimpleValueFactory.getInstance();
 
 	/** replaced (not cleared) when the engine forgets all statements, see {@link StatementList} */
-	private Map<Value, Integer> ids = new HashMap<>();
-	private List<Value> values = new ArrayList<>();
+	private Dictionary values = new Dictionary();
 	private final Map<Integer, Graph> graphs = new HashMap<>();
 	/** the visible statements given as explicit statements */
 	private final TripleSet explicit = new TripleSet();
@@ -170,9 +169,7 @@ public final class RuleEngine {
 	 */
 	public synchronized void clear() {
 		// new instances: statement lists returned before keep reading the values they were created with
-		ids = new HashMap<>();
-		values = new ArrayList<>();
-		values.add(null); // id 0 means "unbound"
+		values = new Dictionary();
 		graphs.clear();
 		graphs.put(VISIBLE, new Graph());
 		explicit.clear();
@@ -433,14 +430,7 @@ public final class RuleEngine {
 	}
 
 	private int id(Value value) {
-		value = canonical(value);
-		Integer id = ids.get(value);
-		if (id == null) {
-			id = values.size();
-			values.add(value);
-			ids.put(value, id);
-		}
-		return id;
+		return values.add(canonical(value));
 	}
 
 	/**
@@ -448,10 +438,10 @@ public final class RuleEngine {
 	 */
 	@Nullable
 	private Fact find(Statement statement) {
-		Integer s = ids.get(canonical(statement.getSubject()));
-		Integer p = ids.get(canonical(statement.getPredicate()));
-		Integer o = ids.get(canonical(statement.getObject()));
-		return (s == null || p == null || o == null) ? null : new Fact(VISIBLE, s, p, o);
+		int s = values.id(canonical(statement.getSubject()));
+		int p = values.id(canonical(statement.getPredicate()));
+		int o = values.id(canonical(statement.getObject()));
+		return (s == 0 || p == 0 || o == 0) ? null : new Fact(VISIBLE, s, p, o);
 	}
 
 	private void addExplicit(Statement statement) {
@@ -1087,6 +1077,67 @@ public final class RuleEngine {
 	}
 
 	/**
+	 * The values of the engine by id and the ids of the values, with {@link Value#equals(Object)} of the canonical
+	 * values. Id 0 means "unbound". The ids are kept in a table with open addressing and linear probing (0 marks a free
+	 * slot) instead of a HashMap: no entry object and no Integer per value, about 12 instead of 60 bytes per value.
+	 * Values are never removed, a dictionary that holds too many is replaced, see {@link #compactIfNeeded()}.
+	 */
+	private static final class Dictionary {
+		private Value[] byId = new Value[16];
+		private int size = 1; // id 0 is "unbound"
+		private int[] table = new int[32];
+
+		/** the value of the given id */
+		private Value get(int id) {
+			return byId[id];
+		}
+
+		/** the number of ids including the unbound id 0 */
+		private int size() {
+			return size;
+		}
+
+		/** the id of the given (canonical) value, 0 if it is unknown */
+		private int id(Value value) {
+			int mask = table.length - 1;
+			for (int slot = hash(value) & mask; ; slot = (slot + 1) & mask) {
+				int id = table[slot];
+				if (id == 0) return 0;
+				if (byId[id].equals(value)) return id;
+			}
+		}
+
+		/** the id of the given (canonical) value, which is added if it is unknown */
+		private int add(Value value) {
+			int id = id(value);
+			if (id != 0) return id;
+			if (size == byId.length) byId = Arrays.copyOf(byId, size * 2);
+			id = size++;
+			byId[id] = value;
+			if (size * 2 > table.length) {
+				table = new int[table.length * 2];
+				for (int i = 1; i < size; i++) insert(i);
+			}
+			else {
+				insert(id);
+			}
+			return id;
+		}
+
+		private void insert(int id) {
+			int mask = table.length - 1;
+			int slot = hash(byId[id]) & mask;
+			while (table[slot] != 0) slot = (slot + 1) & mask;
+			table[slot] = id;
+		}
+
+		private static int hash(Value value) {
+			int h = value.hashCode() * 0x9E3779B9;
+			return h ^ (h >>> 16);
+		}
+	}
+
+	/**
 	 * A map of positive int keys to int values, with open addressing and linear probing; the value 0 means "none".
 	 * Adding never moves entries, and a table that grows is replaced by a new one, so iterating the arrays of the
 	 * table while adding is safe. Removing moves entries (backward shift).
@@ -1275,10 +1326,10 @@ public final class RuleEngine {
 	 */
 	private static final class StatementList extends AbstractList<Statement> implements RandomAccess {
 		private final Triples triples;
-		private final List<Value> values;
+		private final Dictionary values;
 		private final ValueFactory valueFactory;
 
-		private StatementList(Triples triples, List<Value> values, ValueFactory valueFactory) {
+		private StatementList(Triples triples, Dictionary values, ValueFactory valueFactory) {
 			this.triples = triples;
 			this.values = values;
 			this.valueFactory = valueFactory;
