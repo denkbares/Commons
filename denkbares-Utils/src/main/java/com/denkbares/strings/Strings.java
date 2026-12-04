@@ -480,6 +480,9 @@ public class Strings {
 	private static final Pattern LOCALE_PATTERN = Pattern.compile("([\\w^_]{2,3})(?:[\\-_]([\\w^_]{2,3})(?:[\\-_]#([^\\-_]*))?(?:[\\-_](\\p{Graph}+))?)?");
 	// Java 21 provides locales whose Locale.toString() uses language__variant when the country is empty, e.g. be__TARASK.
 	private static final Pattern LOCALE_WITH_EMPTY_COUNTRY_PATTERN = Pattern.compile("([\\w^_]{2,3})[\\-_]{2}((?!#)\\p{Graph}+)");
+	/** the locales parsed so far by their text, see {@link #parseLocale(String)}; limited against unexpected texts */
+	private static final Map<String, Locale> PARSED_LOCALES = new ConcurrentHashMap<>();
+	private static final int MAX_PARSED_LOCALES = 1000;
 
 	private static boolean has(int flags, int flag) {
 		return (flags & flag) != 0;
@@ -2514,6 +2517,16 @@ public class Strings {
 		if (text == null) return null;
 		text = text.trim();
 		if (text.isEmpty()) return Locale.ROOT;
+		// parsed locales are shared: the method is called for every language tagged literal of a query result, so
+		// it must neither create a new locale instance (millions in large wikis) nor match the patterns each time
+		Locale cached = PARSED_LOCALES.get(text);
+		if (cached != null) return cached;
+		Locale locale = parseLocaleUncached(text);
+		if (locale != null && PARSED_LOCALES.size() < MAX_PARSED_LOCALES) PARSED_LOCALES.put(text, locale);
+		return locale;
+	}
+
+	private static Locale parseLocaleUncached(String text) {
 		if (equalsIgnoreCase(text, "ROOT")) return Locale.ROOT;
 		if (equalsIgnoreCase(text, "null")) return null;
 		Matcher matcher = LOCALE_PATTERN.matcher(text);
@@ -2523,14 +2536,14 @@ public class Strings {
 			String variant = matcher.group(4);
 			// TODO: also use script to create locale (use LocaleBuilder) as soon as Java 7 is supported.
 			// String script = matcher.group(3);
-			return new Locale(
+			return Locale.of(
 					lang == null ? "" : lang,
 					country == null ? "" : country,
 					variant == null ? "" : variant);
 		}
 		matcher = LOCALE_WITH_EMPTY_COUNTRY_PATTERN.matcher(text);
 		if (matcher.matches()) {
-			return new Locale(matcher.group(1), "", matcher.group(2));
+			return Locale.of(matcher.group(1), "", matcher.group(2));
 		}
 		return null;
 	}
