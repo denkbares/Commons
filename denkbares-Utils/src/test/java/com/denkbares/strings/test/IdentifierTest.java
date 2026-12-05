@@ -195,4 +195,20 @@ public class IdentifierTest {
 		assertNotEquals(sensitive2, sensitive3);
 		// sensitive2 and sensitive3 will have the same hash code, but that is ok for the hashcode contract
 	}
+
+	@Test
+	public void hashCodeMatchesEqualsIgnoringCase() {
+		// equal ignoring case the way String.equalsIgnoreCase compares, also beyond ASCII
+		String[][] pairs = { { "Umlaut Ä", "umlaut ä" }, { "Iı", "ii" }, { "Ω#x", "ω#X" }, { "\uD801\uDC00", "\uD801\uDC28" } };
+		for (String[] pair : pairs) {
+			Identifier a = new Identifier(false, "path", pair[0]);
+			Identifier b = new Identifier(false, "PATH", pair[1]);
+			assertEquals(a, b);
+			assertEquals(a.hashCode(), b.hashCode());
+		}
+		// the hash code is cached and stable
+		Identifier identifier = new Identifier("a", "b");
+		assertEquals(identifier.hashCode(), identifier.hashCode());
+		assertNotEquals(new Identifier("a", "b").hashCode(), new Identifier("ab").hashCode());
+	}
 }

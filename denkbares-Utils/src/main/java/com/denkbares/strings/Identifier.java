@@ -43,8 +43,12 @@ public class Identifier implements Comparable<Identifier> {
 	private final String[] pathElements;
 
 	private String externalForm = null;
-	private String externalFormLowerCase = null;
 	private String prettyPrint = null;
+	/**
+	 * Cached hash code, 0 if not computed yet. The hash is computed from the path elements instead of from a (cached)
+	 * lower case external form, so the identifiers do not keep two more strings each (millions in large wikis).
+	 */
+	private int hash = 0;
 	private final boolean caseSensitive;
 
 	public Identifier(String... pathElements) {
@@ -109,7 +113,23 @@ public class Identifier implements Comparable<Identifier> {
 
 	@Override
 	public int hashCode() {
-		return toExternalFormLowerCase().hashCode();
+		int h = hash;
+		if (h == 0) {
+			// consistent with equals: same value for path elements that are equal ignoring case, compared the way
+			// String.equalsIgnoreCase compares characters
+			h = 1;
+			for (String element : pathElements) {
+				int elementHash = 0;
+				for (int i = 0; i < element.length(); ) {
+					int codePoint = element.codePointAt(i);
+					elementHash = 31 * elementHash + Character.toLowerCase(Character.toUpperCase(codePoint));
+					i += Character.charCount(codePoint);
+				}
+				h = 31 * h + elementHash;
+			}
+			hash = h;
+		}
+		return h;
 	}
 
 	@Override
@@ -322,10 +342,13 @@ public class Identifier implements Comparable<Identifier> {
 	}
 
 	private String toExternalFormLowerCase() {
-		if (this.externalFormLowerCase == null) {
-			this.externalFormLowerCase = toExternalForm().toLowerCase();
+		// not cached and without caching the external form: only needed to compare identifiers that are equal ignoring
+		// case (e.g. in sorted sets of term definitions), the strings would stay in the heap for millions of identifiers
+		String externalForm = this.externalForm;
+		if (externalForm == null) {
+			externalForm = (this.isCaseSensitive() ? "C" : "c") + SEPARATOR + getParsableString(CONTROL_CHARS, pathElements);
 		}
-		return this.externalFormLowerCase;
+		return externalForm.toLowerCase();
 	}
 
 	/**
