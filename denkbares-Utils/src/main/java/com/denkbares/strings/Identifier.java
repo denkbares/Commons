@@ -45,8 +45,8 @@ public class Identifier implements Comparable<Identifier> {
 	private String externalForm = null;
 	private String prettyPrint = null;
 	/**
-	 * Cached hash code, 0 if not computed yet. The hash is computed from the path elements instead of from a (cached)
-	 * lower case external form, so the identifiers do not keep two more strings each (millions in large wikis).
+	 * Cached hash code, 0 if not computed yet. Only the hash of the lower case external form is cached, not the string
+	 * itself, so the identifiers do not keep two more strings each (millions in large wikis).
 	 */
 	private int hash = 0;
 	private final boolean caseSensitive;
@@ -115,18 +115,9 @@ public class Identifier implements Comparable<Identifier> {
 	public int hashCode() {
 		int h = hash;
 		if (h == 0) {
-			// consistent with equals: same value for path elements that are equal ignoring case, compared the way
-			// String.equalsIgnoreCase compares characters
-			h = 1;
-			for (String element : pathElements) {
-				int elementHash = 0;
-				for (int i = 0; i < element.length(); ) {
-					int codePoint = element.codePointAt(i);
-					elementHash = 31 * elementHash + Character.toLowerCase(Character.toUpperCase(codePoint));
-					i += Character.charCount(codePoint);
-				}
-				h = 31 * h + elementHash;
-			}
+			// the hash of the lower case external form, as before it was cached: keeps the iteration order of hash
+			// based collections (some results still depend on it), the strings are dropped after the computation
+			h = toExternalFormLowerCase().hashCode();
 			hash = h;
 		}
 		return h;
@@ -339,8 +330,9 @@ public class Identifier implements Comparable<Identifier> {
 	}
 
 	private String toExternalFormLowerCase() {
-		// not cached and without caching the external form: only needed to compare identifiers that are equal ignoring
-		// case (e.g. in sorted sets of term definitions), the strings would stay in the heap for millions of identifiers
+		// not cached and without caching the external form: only needed once for the (cached) hash code and to compare
+		// identifiers that are equal ignoring case (e.g. in sorted sets of term definitions), the strings would stay in
+		// the heap for millions of identifiers
 		String externalForm = this.externalForm;
 		if (externalForm == null) {
 			externalForm = createExternalForm(CONTROL_CHARS);

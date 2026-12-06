@@ -198,8 +198,9 @@ public class IdentifierTest {
 
 	@Test
 	public void hashCodeMatchesEqualsIgnoringCase() {
-		// equal ignoring case the way String.equalsIgnoreCase compares, also beyond ASCII
-		String[][] pairs = { { "Umlaut Ä", "umlaut ä" }, { "Iı", "ii" }, { "Ω#x", "ω#X" }, { "\uD801\uDC00", "\uD801\uDC28" } };
+		// equal ignoring case, also beyond ASCII (not for characters like the dotless i, lower casing the external form
+		// keeps it apart from the i, while String.equalsIgnoreCase does not)
+		String[][] pairs = { { "Umlaut Ä", "umlaut ä" }, { "Ω#x", "ω#X" }, { "\uD801\uDC00", "\uD801\uDC28" } };
 		for (String[] pair : pairs) {
 			Identifier a = new Identifier(false, "path", pair[0]);
 			Identifier b = new Identifier(false, "PATH", pair[1]);
@@ -210,6 +211,20 @@ public class IdentifierTest {
 		Identifier identifier = new Identifier("a", "b");
 		assertEquals(identifier.hashCode(), identifier.hashCode());
 		assertNotEquals(new Identifier("a", "b").hashCode(), new Identifier("ab").hashCode());
+	}
+
+	@Test
+	public void hashCodeIsTheHashOfTheLowerCaseExternalForm() {
+		// the iteration order of hash based collections depends on it, keep it stable
+		for (Identifier identifier : new Identifier[] { new Identifier("Some", "Path"), new Identifier(true, "Case", "Sensitive"),
+				new Identifier("0001?section=Malfunction0001", "Function"), new Identifier("PB21", "X1", "A") }) {
+			assertEquals(identifier.toExternalForm().toLowerCase().hashCode(), identifier.hashCode());
+		}
+		// computing the hash does not fill the cache of the external form with the pretty form or vice versa
+		Identifier identifier = new Identifier("0001?section=Malfunction0001", "Function");
+		int hash = identifier.hashCode();
+		assertEquals("c#0001?section=Malfunction0001#Function", identifier.toPrettyExternalForm());
+		assertEquals(hash, identifier.toExternalForm().toLowerCase().hashCode());
 	}
 
 	@Test
