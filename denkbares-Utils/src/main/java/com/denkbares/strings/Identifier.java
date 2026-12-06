@@ -306,7 +306,13 @@ public class Identifier implements Comparable<Identifier> {
 	 * @created 07.05.2012
 	 */
 	public String toExternalForm() {
-		return toExternalForm(CONTROL_CHARS);
+		// local variable, the field may be set concurrently
+		String externalForm = this.externalForm;
+		if (externalForm == null) {
+			externalForm = createExternalForm(CONTROL_CHARS);
+			this.externalForm = externalForm;
+		}
+		return externalForm;
 	}
 
 	/**
@@ -319,26 +325,17 @@ public class Identifier implements Comparable<Identifier> {
 	 * @created 07.05.2012
 	 */
 	public String toPrettyExternalForm() {
-		return toExternalForm(null);
+		// not cached: the cache holds the form of toExternalForm(), which must not depend on which form was asked first
+		return createExternalForm(null);
 	}
 
 	/**
-	 * Generates and returns the external representation or form of this {@link Identifier}. It is a String that can be
-	 * transformed back into an identical {@link Identifier} as the originating one by using {@link
-	 * Identifier#fromExternalForm(String)}.<br/> Basically the external form is the path elements connected with a
-	 * separator and proper quoting if the separator icon is contained in one of the path elements.
+	 * Creates the external representation or form of this {@link Identifier}, see {@link #toExternalForm()}.
 	 *
 	 * @param controlChars optional chars causing identifier elements to be quoted
-	 * @created 07.05.2012
 	 */
-	private String toExternalForm(char[] controlChars) {
-		// use local variable to avoid NPEs when
-		String externalForm = this.externalForm;
-		if (externalForm == null) {
-			externalForm = (this.isCaseSensitive() ? "C" : "c") + SEPARATOR + getParsableString(controlChars, pathElements);
-			this.externalForm = externalForm;
-		}
-		return externalForm;
+	private String createExternalForm(char[] controlChars) {
+		return (this.isCaseSensitive() ? "C" : "c") + SEPARATOR + getParsableString(controlChars, pathElements);
 	}
 
 	private String toExternalFormLowerCase() {
@@ -346,7 +343,7 @@ public class Identifier implements Comparable<Identifier> {
 		// case (e.g. in sorted sets of term definitions), the strings would stay in the heap for millions of identifiers
 		String externalForm = this.externalForm;
 		if (externalForm == null) {
-			externalForm = (this.isCaseSensitive() ? "C" : "c") + SEPARATOR + getParsableString(CONTROL_CHARS, pathElements);
+			externalForm = createExternalForm(CONTROL_CHARS);
 		}
 		return externalForm.toLowerCase();
 	}

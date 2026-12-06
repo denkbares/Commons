@@ -211,4 +211,21 @@ public class IdentifierTest {
 		assertEquals(identifier.hashCode(), identifier.hashCode());
 		assertNotEquals(new Identifier("a", "b").hashCode(), new Identifier("ab").hashCode());
 	}
+
+	@Test
+	public void externalFormsDoNotDependOnCallOrder() {
+		String externalForm = "c#\"0001?section=Malfunction0001\"#Function";
+		String prettyExternalForm = "c#0001?section=Malfunction0001#Function";
+
+		Identifier prettyFirst = new Identifier("0001?section=Malfunction0001", "Function");
+		assertEquals(prettyExternalForm, prettyFirst.toPrettyExternalForm());
+		assertEquals(externalForm, prettyFirst.toExternalForm());
+
+		Identifier externalFirst = new Identifier("0001?section=Malfunction0001", "Function");
+		assertEquals(externalForm, externalFirst.toExternalForm());
+		assertEquals(prettyExternalForm, externalFirst.toPrettyExternalForm());
+
+		assertEquals(prettyFirst, Identifier.fromExternalForm(prettyExternalForm));
+		assertEquals(prettyFirst, Identifier.fromExternalForm(externalForm));
+	}
 }
